@@ -8,6 +8,7 @@ endif()
 
 add_library(sig_engine STATIC
     src/sig_engine.cpp
+    src/sig_resilience.cpp
 )
 target_compile_features(sig_engine PUBLIC cxx_std_20)
 if(MSVC)

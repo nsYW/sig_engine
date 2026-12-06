@@ -1,0 +1,3552 @@
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include "sig_engine.h"
+#include "x64_len_dec.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstring>
+#include <cwchar>
+#include <limits>
+#include <thread>
+#include <utility>
+
+namespace sig_engine {
+
+namespace {
+
+// ============================================================================
+// POD-only SEH helpers (MSVC C2712-safe: no C++ objects with destructors)
+// ============================================================================
+
+bool SafeCopyBytesPod(uintptr_t src, void* dst, size_t len) noexcept {
+    if (!src || !dst || len == 0u) return false;
+    __try {
+        std::memcpy(dst, reinterpret_cast<const void*>(src), len);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool SafeReadPeLayoutPod(uintptr_t base,
+                         uint32_t& out_lfanew,
+                         uint32_t& out_sec_end,
+                         uint32_t& out_export_rva,
+                         uint32_t& out_export_sz) noexcept {
+    out_lfanew = 0u;
+    out_sec_end = 0u;
+    out_export_rva = 0u;
+    out_export_sz = 0u;
+    if (!base) return false;
+    __try {
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+        if (dos->e_lfanew < 0 || dos->e_lfanew > 0x10000) return false;
+        const uint32_t lfanew = static_cast<uint32_t>(dos->e_lfanew);
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + lfanew);
+        if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+        if (nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64) return false;
+        if (nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return false;
+        const uint16_t num_secs = nt->FileHeader.NumberOfSections;
+        if (num_secs == 0u || num_secs > 128u) return false;
+        const size_t sec_off = static_cast<size_t>(lfanew) +
+                               offsetof(IMAGE_NT_HEADERS64, OptionalHeader) +
+                               nt->FileHeader.SizeOfOptionalHeader;
+        const size_t sec_end = sec_off + static_cast<size_t>(num_secs) * sizeof(IMAGE_SECTION_HEADER);
+        if (sec_end > 0x20000u) return false;
+
+        out_lfanew = lfanew;
+        out_sec_end = static_cast<uint32_t>(sec_end);
+        if (nt->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXPORT) {
+            const auto& exp = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+            out_export_rva = exp.VirtualAddress;
+            out_export_sz = exp.Size;
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+inline uint32_t HashU32Mix(uint32_t x) noexcept {
+    x ^= x >> 16;
+    x *= 0x85EBCA6Bu;
+    x ^= x >> 13;
+    x *= 0xC2B2AE35u;
+    x ^= x >> 16;
+    return x;
+}
+
+inline unsigned CalcWorkerCountResil(const PeView& pe, size_t max_chunks) noexcept {
+    if (!pe.allow_parallel) return 1u;
+    unsigned hw = std::thread::hardware_concurrency();
+    if (hw == 0u) hw = 4u;
+    if (hw > 8u) hw = 8u;
+    if (max_chunks < static_cast<size_t>(hw)) {
+        hw = static_cast<unsigned>(max_chunks);
+    }
+    return (hw == 0u) ? 1u : hw;
+}
+
+// ============================================================================
+// SHA-256 (FIPS 180-4) internals
+// ============================================================================
+
+constexpr uint32_t kSha256K[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+};
+
+inline uint32_t Rotr32(uint32_t x, unsigned n) noexcept {
+    return (x >> n) | (x << (32u - n));
+}
+
+inline uint32_t LoadBe32(const uint8_t* p) noexcept {
+    return (static_cast<uint32_t>(p[0]) << 24) |
+           (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) |
+           static_cast<uint32_t>(p[3]);
+}
+
+inline void StoreBe32(uint8_t* p, uint32_t v) noexcept {
+    p[0] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+    p[2] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    p[3] = static_cast<uint8_t>(v & 0xFFu);
+}
+
+void Sha256CompressBlock(uint32_t state[8], const uint8_t block[64]) noexcept {
+    uint32_t w[64];
+    for (int i = 0; i < 16; ++i) {
+        w[i] = LoadBe32(block + static_cast<size_t>(i) * 4u);
+    }
+    for (int i = 16; i < 64; ++i) {
+        const uint32_t s0 = Rotr32(w[i - 15], 7) ^ Rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        const uint32_t s1 = Rotr32(w[i - 2], 17) ^ Rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+
+    uint32_t a = state[0];
+    uint32_t b = state[1];
+    uint32_t c = state[2];
+    uint32_t d = state[3];
+    uint32_t e = state[4];
+    uint32_t f = state[5];
+    uint32_t g = state[6];
+    uint32_t h = state[7];
+
+    for (int i = 0; i < 64; ++i) {
+        const uint32_t S1 = Rotr32(e, 6) ^ Rotr32(e, 11) ^ Rotr32(e, 25);
+        const uint32_t ch = (e & f) ^ ((~e) & g);
+        const uint32_t temp1 = h + S1 + ch + kSha256K[i] + w[i];
+        const uint32_t S0 = Rotr32(a, 2) ^ Rotr32(a, 13) ^ Rotr32(a, 22);
+        const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        const uint32_t temp2 = S0 + maj;
+
+        h = g;
+        g = f;
+        f = e;
+        e = d + temp1;
+        d = c;
+        c = b;
+        b = a;
+        a = temp1 + temp2;
+    }
+
+    state[0] += a;
+    state[1] += b;
+    state[2] += c;
+    state[3] += d;
+    state[4] += e;
+    state[5] += f;
+    state[6] += g;
+    state[7] += h;
+}
+
+inline int HexCharToNibble(char c) noexcept {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+// ============================================================================
+// SPP64 64-prime table (all odd primes >= 3, coprime to 2^64)
+// ============================================================================
+
+constexpr uint64_t kSppPrimes[64] = {
+      3ULL,   5ULL,   7ULL,  11ULL,  13ULL,  17ULL,  19ULL,  23ULL,
+     29ULL,  31ULL,  37ULL,  41ULL,  43ULL,  47ULL,  53ULL,  59ULL,
+     61ULL,  67ULL,  71ULL,  73ULL,  79ULL,  83ULL,  89ULL,  97ULL,
+    101ULL, 103ULL, 107ULL, 109ULL, 113ULL, 127ULL, 131ULL, 137ULL,
+    139ULL, 149ULL, 151ULL, 157ULL, 163ULL, 167ULL, 173ULL, 179ULL,
+    181ULL, 191ULL, 193ULL, 197ULL, 199ULL, 211ULL, 223ULL, 227ULL,
+    229ULL, 233ULL, 239ULL, 241ULL, 251ULL, 257ULL, 263ULL, 269ULL,
+    271ULL, 277ULL, 281ULL, 283ULL, 293ULL, 307ULL, 311ULL, 313ULL
+};
+
+struct DecodedX64Ex {
+    sig_x64::InsnInfo base{};
+    uint8_t map       = 0;    // 0=1B, 1=0F, 2=0F38, 3=0F3A
+    uint8_t op        = 0;
+    uint8_t mod       = 0;
+    uint8_t reg_field = 0;    // 0..15 (includes REX.R)
+    uint8_t rm_field  = 0;    // 0..15 (includes REX.B)
+    uint8_t modrm_reg = 0;    // raw 0..7 (opcode extension)
+    uint8_t vex_pp    = 0;    // 0=none, 1=66, 2=F3, 3=F2
+    bool    has_66    = false;
+    bool    has_f2    = false;
+    bool    has_f3    = false;
+    bool    has_lock  = false;
+    bool    has_rex   = false;
+    bool    rex_w     = false;
+    bool    rex_r     = false;
+    bool    rex_x     = false;
+    bool    rex_b     = false;
+    bool    is_vex    = false;
+    bool    vex_l     = false;
+    bool    is_mem    = false;
+    bool    has_index = false;
+};
+
+DecodedX64Ex DecodeEx(const uint8_t* code, size_t max_len) noexcept {
+    DecodedX64Ex ex{};
+    ex.base = sig_x64::DecodeInsn(code, max_len);
+    if (ex.base.len == 0u) return ex;
+
+    size_t pos = 0u;
+    const size_t lim = ex.base.len;
+    while (pos < lim) {
+        const uint8_t b = code[pos];
+        if (b == 0x66u) { ex.has_66 = true; ++pos; }
+        else if (b == 0x67u) { ++pos; }
+        else if (b == 0xF2u) { ex.has_f2 = true; ++pos; }
+        else if (b == 0xF3u) { ex.has_f3 = true; ++pos; }
+        else if (b == 0xF0u) { ex.has_lock = true; ++pos; }
+        else if (b == 0x26u || b == 0x2Eu || b == 0x36u || b == 0x3Eu ||
+                 b == 0x64u || b == 0x65u) {
+            ++pos;
+        } else {
+            break;
+        }
+    }
+
+    if (pos < lim && (code[pos] & 0xF0u) == 0x40u) {
+        const uint8_t rex = code[pos++];
+        ex.has_rex = true;
+        ex.rex_w = (rex & 0x08u) != 0u;
+        ex.rex_r = (rex & 0x04u) != 0u;
+        ex.rex_x = (rex & 0x02u) != 0u;
+        ex.rex_b = (rex & 0x01u) != 0u;
+    }
+
+    if (pos < ex.base.opcode_off) {
+        if (code[pos] == 0xC5u && pos + 2u <= ex.base.opcode_off) {
+            ex.is_vex = true;
+            ex.map = 1u;
+            const uint8_t b1 = code[pos + 1u];
+            ex.rex_r = (b1 & 0x80u) == 0u;
+            ex.vex_l = (b1 & 0x04u) != 0u;
+            ex.vex_pp = static_cast<uint8_t>(b1 & 0x03u);
+        } else if (code[pos] == 0xC4u && pos + 3u <= ex.base.opcode_off) {
+            ex.is_vex = true;
+            const uint8_t b1 = code[pos + 1u];
+            const uint8_t b2 = code[pos + 2u];
+            ex.map = static_cast<uint8_t>(b1 & 0x1Fu);
+            ex.rex_r = (b1 & 0x80u) == 0u;
+            ex.rex_x = (b1 & 0x40u) == 0u;
+            ex.rex_b = (b1 & 0x20u) == 0u;
+            ex.rex_w = (b2 & 0x80u) != 0u;
+            ex.vex_l = (b2 & 0x04u) != 0u;
+            ex.vex_pp = static_cast<uint8_t>(b2 & 0x03u);
+        } else if (code[pos] == 0x62u && pos + 4u <= ex.base.opcode_off) {
+            ex.is_vex = true;
+            const uint8_t b1 = code[pos + 1u];
+            const uint8_t b2 = code[pos + 2u];
+            const uint8_t b3 = code[pos + 3u];
+            ex.map = static_cast<uint8_t>(b1 & 0x07u);
+            ex.rex_r = (b1 & 0x80u) == 0u;
+            ex.rex_x = (b1 & 0x40u) == 0u;
+            ex.rex_b = (b1 & 0x20u) == 0u;
+            ex.rex_w = (b2 & 0x80u) != 0u;
+            ex.vex_pp = static_cast<uint8_t>(b2 & 0x03u);
+            ex.vex_l = ((b3 >> 5) & 3u) != 0u;
+        } else if (code[pos] == 0x0Fu) {
+            if (pos + 2u == ex.base.opcode_off && code[pos + 1u] == 0x38u) ex.map = 2u;
+            else if (pos + 2u == ex.base.opcode_off && code[pos + 1u] == 0x3Au) ex.map = 3u;
+            else ex.map = 1u;
+        }
+    }
+
+    ex.op = code[ex.base.opcode_off];
+    if (ex.base.modrm_off != 0u && ex.base.modrm_off < lim) {
+        const uint8_t modrm = code[ex.base.modrm_off];
+        ex.mod = static_cast<uint8_t>((modrm >> 6) & 3u);
+        ex.modrm_reg = static_cast<uint8_t>((modrm >> 3) & 7u);
+        const uint8_t rm = static_cast<uint8_t>(modrm & 7u);
+        ex.reg_field = static_cast<uint8_t>(ex.modrm_reg | (ex.rex_r ? 8u : 0u));
+        ex.rm_field = static_cast<uint8_t>(rm | (ex.rex_b ? 8u : 0u));
+        ex.is_mem = (ex.mod != 3u);
+        if (ex.is_mem && rm == 4u && static_cast<size_t>(ex.base.modrm_off) + 1u < lim) {
+            const uint8_t sib = code[ex.base.modrm_off + 1u];
+            const uint8_t sib_idx = static_cast<uint8_t>(((sib >> 3) & 7u) | (ex.rex_x ? 8u : 0u));
+            ex.has_index = (sib_idx != 4u);
+        }
+    }
+    return ex;
+}
+
+// Classify instruction into [0..63] for SPP64, or -1 to ignore (NOP / INT3 / ENDBR64 padding).
+int ClassifyInsnForSpp64(const DecodedX64Ex& ex) noexcept {
+    if (ex.base.len == 0u) return -1;
+    if (ex.base.is_endbr64) return -1; // Ignore CET ENDBR64/ENDBR32 so /cetcompat doesn't perturb SPP64
+    const uint8_t op = ex.op;
+
+    if (!ex.is_vex && ex.map == 0u) {
+        if (op == 0x90u && !ex.rex_b) {
+            if (ex.has_f3) return 63; // PAUSE (F3 90) preserved in dedicated bucket
+            return -1;                // NOP / 66 90 padding
+        }
+        if (op == 0xCCu) return -1;              // INT3 padding
+        if (ex.has_lock) return 60;              // atomic LOCK op
+
+        if (op == 0xE8u) return 0;               // CALL rel32
+        if (op == 0xE9u || op == 0xEBu) return 1;// JMP rel
+        if (op >= 0x70u && op <= 0x7Fu) return 2;// Jcc rel8
+        if (op == 0xC2u || op == 0xC3u) return 3;// RET
+        if (op == 0x8Du) return 4;               // LEA
+        if (op == 0x8Bu || op == 0x8Au) return ex.is_mem ? 5 : 6;   // MOV load / reg
+        if (op == 0x89u || op == 0x88u) return ex.is_mem ? 7 : 6;   // MOV store / reg
+        if (op == 0xC6u || op == 0xC7u) return ex.is_mem ? 8 : 9;   // MOV mem/reg, imm
+        if ((op >= 0xB0u && op <= 0xBFu)) return 9;                 // MOV reg, imm
+        if (op == 0x63u) return 10;                                 // MOVSXD
+        if (op >= 0x50u && op <= 0x57u) return 11;                  // PUSH reg
+        if (op >= 0x58u && op <= 0x5Fu) return 12;                  // POP reg
+        if (op == 0x68u || op == 0x6Au) return 11;                  // PUSH imm
+        if (op == 0x84u || op == 0x85u || op == 0xA8u || op == 0xA9u) return 13; // TEST
+        if (op >= 0x38u && op <= 0x3Du) return 14;                  // CMP
+        if (op <= 0x05u) return 15;                                 // ADD
+        if (op >= 0x08u && op <= 0x0Du) return 16;                  // OR
+        if (op >= 0x10u && op <= 0x1Du) return 17;                  // ADC/SBB
+        if (op >= 0x20u && op <= 0x25u) return 18;                  // AND
+        if (op >= 0x28u && op <= 0x2Du) return 19;                  // SUB
+        if (op >= 0x30u && op <= 0x35u) return 20;                  // XOR
+        if (op == 0x80u || op == 0x81u || op == 0x83u) {
+            switch (ex.modrm_reg) {
+                case 0: return 15; // ADD imm
+                case 1: return 16; // OR imm
+                case 2: case 3: return 17; // ADC/SBB
+                case 4: return 18; // AND imm
+                case 5: return 19; // SUB imm
+                case 6: return 20; // XOR imm
+                case 7: return 14; // CMP imm
+                default: return 21;
+            }
+        }
+        if (op == 0x69u || op == 0x6Bu) return 22;                  // IMUL imm
+        if (op == 0xC0u || op == 0xC1u || (op >= 0xD0u && op <= 0xD3u)) return 23; // SHIFT/ROT
+        if (op == 0xF6u || op == 0xF7u) {
+            if (ex.modrm_reg <= 1u) return 13;                      // TEST imm
+            if (ex.modrm_reg == 2u || ex.modrm_reg == 3u) return 24;// NOT/NEG
+            return 25;                                              // MUL/IMUL/DIV/IDIV
+        }
+        if (op == 0xFEu) return 26;                                 // INC/DEC8
+        if (op == 0xFFu) {
+            if (ex.modrm_reg <= 1u) return 26;                      // INC/DEC
+            if (ex.modrm_reg == 2u || ex.modrm_reg == 3u) return 27;// CALL indirect
+            if (ex.modrm_reg == 4u || ex.modrm_reg == 5u) return 28;// JMP indirect
+            return 11;                                              // PUSH mem
+        }
+        if (op == 0x98u || op == 0x99u) return 29;                  // CDQE/CQO
+        if (op == 0x86u || op == 0x87u || (op >= 0x90u && op <= 0x97u)) return 30; // XCHG
+        if (op >= 0xA4u && op <= 0xAFu) return 31;                  // String ops (MOVS/STOS/CMPS)
+        return 32 + static_cast<int>(op & 3u);
+    }
+
+    if (!ex.is_vex && ex.map == 1u) {
+        if (op == 0x1Fu) return -1;                                 // multi-byte NOP
+        if (op >= 0x80u && op <= 0x8Fu) return 2;                   // Jcc rel32 (same class as Jcc rel8)
+        if (op >= 0x40u && op <= 0x4Fu) return 36;                  // CMOVcc
+        if (op >= 0x90u && op <= 0x9Fu) return 37;                  // SETcc
+        if (op == 0xB6u || op == 0xB7u) return 38;                  // MOVZX
+        if (op == 0xBEu || op == 0xBFu) return 39;                  // MOVSX
+        if (op == 0xAFu) return 22;                                 // IMUL
+        if (op == 0xBCu || op == 0xBDu || op == 0xB8u) return 40;   // BSF/BSR/POPCNT/TZCNT
+        if (op == 0xA3u || op == 0xABu || op == 0xB3u || op == 0xBAu || op == 0xBBu) return 41; // BT*
+        if (op == 0xA4u || op == 0xA5u || op == 0xACu || op == 0xADu) return 42; // SHLD/SHRD
+        if (op == 0xB0u || op == 0xB1u || op == 0xC0u || op == 0xC1u) return 60; // CMPXCHG/XADD
+        if (op == 0x10u || op == 0x28u || op == 0x6Eu || op == 0x6Fu) return 43; // SSE load/mov
+        if (op == 0x11u || op == 0x29u || op == 0x7Eu || op == 0x7Fu || op == 0xD6u) return 44; // SSE store/mov
+        if (op == 0x2Eu || op == 0x2Fu || op == 0xC2u) return 45;   // SSE cmp
+        if (op == 0x2Au || op == 0x2Cu || op == 0x2Du || op == 0x5Au || op == 0x5Bu) return 46; // SSE cvt
+        if (op >= 0x51u && op <= 0x5Fu) return 47 + static_cast<int>(op & 3u); // SSE arith
+        if (op >= 0xC8u && op <= 0xCFu) return 51;                  // BSWAP
+        return 52 + static_cast<int>(op & 3u);
+    }
+
+    if (ex.is_vex) {
+        if (op == 0x10u || op == 0x28u || op == 0x6Eu || op == 0x6Fu) return 56;
+        if (op == 0x11u || op == 0x29u || op == 0x7Eu || op == 0x7Fu || op == 0xD6u) return 57;
+        if (op == 0x2Eu || op == 0x2Fu || op == 0xC2u) return 58;
+        return 59 + static_cast<int>(op & 3u);
+    }
+
+    // 0F 38 / 0F 3A
+    return 61 + static_cast<int>(op & 1u);
+}
+
+// ============================================================================
+// BoundedAffineSlicer helpers
+// ============================================================================
+
+inline bool CheckedAddS32(int32_t a, int32_t b, int32_t& out) noexcept {
+    const int64_t sum = static_cast<int64_t>(a) + static_cast<int64_t>(b);
+    if (sum < std::numeric_limits<int32_t>::min() || sum > std::numeric_limits<int32_t>::max()) {
+        return false;
+    }
+    out = static_cast<int32_t>(sum);
+    return true;
+}
+
+inline bool AffineValEquals(const AffineVal& a, const AffineVal& b) noexcept {
+    return a.kind == b.kind &&
+           a.root_reg == b.root_reg &&
+           a.deref_lvl == b.deref_lvl &&
+           a.off[0] == b.off[0] &&
+           a.off[1] == b.off[1] &&
+           a.off[2] == b.off[2];
+}
+
+inline uint8_t NormalizeGpr8(uint8_t r, bool has_rex) noexcept {
+    if (!has_rex && r >= 4u && r <= 7u) return static_cast<uint8_t>(r - 4u);
+    return r;
+}
+
+struct AffineStackSlot {
+    bool      used      = false;
+    int64_t   frame_off = 0;
+    AffineVal val{};
+};
+
+struct AffineState {
+    AffineVal       gpr[BoundedAffineSlicer::kNumGprs]{};
+    AffineStackSlot stack[BoundedAffineSlicer::kNumStackSlots]{};
+    uint32_t        next_evict    = 0u;
+    int64_t         rsp_delta     = 0;
+    int64_t         rbp_delta     = 0;
+    bool            has_rbp_frame = false;
+    bool            rsp_valid     = true;
+
+    void InvalidateAllStack() noexcept {
+        for (size_t i = 0; i < BoundedAffineSlicer::kNumStackSlots; ++i) {
+            stack[i].used = false;
+        }
+    }
+
+    void InvalidateStackRange(int64_t foff, uint8_t access_sz) noexcept {
+        const int64_t w_lo = foff;
+        const int64_t w_hi = foff + ((access_sz > 0u) ? static_cast<int64_t>(access_sz) : 8LL);
+        for (size_t i = 0; i < BoundedAffineSlicer::kNumStackSlots; ++i) {
+            if (!stack[i].used) continue;
+            const int64_t s_lo = stack[i].frame_off;
+            const int64_t s_hi = s_lo + 8LL;
+            if (w_lo < s_hi && s_lo < w_hi) {
+                stack[i].used = false;
+            }
+        }
+    }
+
+    void StoreStack(int64_t foff, const AffineVal& v) noexcept {
+        if (v.kind == AffineBaseKind::Unknown) {
+            InvalidateStackRange(foff, 8u);
+            return;
+        }
+        size_t free_idx = BoundedAffineSlicer::kNumStackSlots;
+        for (size_t i = 0; i < BoundedAffineSlicer::kNumStackSlots; ++i) {
+            if (stack[i].used && stack[i].frame_off == foff) {
+                stack[i].val = v;
+                return;
+            }
+            if (!stack[i].used && free_idx == BoundedAffineSlicer::kNumStackSlots) {
+                free_idx = i;
+            }
+        }
+        const size_t slot = (free_idx < BoundedAffineSlicer::kNumStackSlots)
+                                ? free_idx
+                                : (next_evict++ % BoundedAffineSlicer::kNumStackSlots);
+        stack[slot].used = true;
+        stack[slot].frame_off = foff;
+        stack[slot].val = v;
+    }
+
+    AffineVal LoadStack(int64_t foff) const noexcept {
+        for (size_t i = 0; i < BoundedAffineSlicer::kNumStackSlots; ++i) {
+            if (stack[i].used && stack[i].frame_off == foff) {
+                return stack[i].val;
+            }
+        }
+        return AffineVal{};
+    }
+
+    void ClobberWin64Volatile() noexcept {
+        static constexpr uint8_t kVolatile[7] = {0u, 1u, 2u, 8u, 9u, 10u, 11u};
+        for (uint8_t r : kVolatile) {
+            gpr[r] = AffineVal{};
+        }
+    }
+};
+
+void MergeAffineState(AffineState& dst, const AffineState& src) noexcept {
+    for (size_t r = 0; r < BoundedAffineSlicer::kNumGprs; ++r) {
+        if (!AffineValEquals(dst.gpr[r], src.gpr[r])) {
+            dst.gpr[r] = AffineVal{};
+        }
+    }
+    if (!dst.rsp_valid || !src.rsp_valid || dst.rsp_delta != src.rsp_delta) {
+        dst.rsp_valid = false;
+        dst.InvalidateAllStack();
+    } else {
+        for (size_t i = 0; i < BoundedAffineSlicer::kNumStackSlots; ++i) {
+            if (!dst.stack[i].used) continue;
+            const AffineVal sv = src.LoadStack(dst.stack[i].frame_off);
+            if (!AffineValEquals(dst.stack[i].val, sv)) {
+                dst.stack[i].used = false;
+            }
+        }
+    }
+    if (dst.has_rbp_frame != src.has_rbp_frame || dst.rbp_delta != src.rbp_delta) {
+        dst.has_rbp_frame = false;
+    }
+}
+
+void ClassifyMemAccess(const DecodedX64Ex& ex, uint8_t& out_size, bool& out_is_write) noexcept {
+    out_size = 0u;
+    out_is_write = false;
+    if (!ex.is_mem) return;
+
+    const uint8_t op = ex.op;
+    const uint8_t gp_sz = ex.rex_w ? 8u : (ex.has_66 ? 2u : 4u);
+
+    if (!ex.is_vex && ex.map == 0u) {
+        if (op == 0x8Du) { // LEA
+            out_size = 0u;
+            out_is_write = false;
+            return;
+        }
+        if (op == 0x88u) { out_size = 1u; out_is_write = true; return; }
+        if (op == 0x89u) { out_size = gp_sz; out_is_write = true; return; }
+        if (op == 0x8Au) { out_size = 1u; out_is_write = false; return; }
+        if (op == 0x8Bu) { out_size = gp_sz; out_is_write = false; return; }
+        if (op == 0xC6u) { out_size = 1u; out_is_write = true; return; }
+        if (op == 0xC7u) { out_size = gp_sz; out_is_write = true; return; }
+        if (op == 0x63u) { out_size = 4u; out_is_write = false; return; }
+        if (op == 0x69u || op == 0x6Bu) { out_size = gp_sz; out_is_write = false; return; }
+        if (op < 0x40u) {
+            const uint8_t low = static_cast<uint8_t>(op & 7u);
+            const bool is_cmp = (op >= 0x38u);
+            if (low == 0u) { out_size = 1u; out_is_write = !is_cmp; return; }
+            if (low == 1u) { out_size = gp_sz; out_is_write = !is_cmp; return; }
+            if (low == 2u) { out_size = 1u; out_is_write = false; return; }
+            if (low == 3u) { out_size = gp_sz; out_is_write = false; return; }
+        }
+        if (op == 0x80u) { out_size = 1u; out_is_write = (ex.modrm_reg != 7u); return; }
+        if (op == 0x81u || op == 0x83u) { out_size = gp_sz; out_is_write = (ex.modrm_reg != 7u); return; }
+        if (op == 0x84u) { out_size = 1u; out_is_write = false; return; }
+        if (op == 0x85u) { out_size = gp_sz; out_is_write = false; return; }
+        if (op == 0x86u) { out_size = 1u; out_is_write = true; return; }
+        if (op == 0x87u) { out_size = gp_sz; out_is_write = true; return; }
+        if (op == 0xC0u || op == 0xD0u || op == 0xD2u) { out_size = 1u; out_is_write = true; return; }
+        if (op == 0xC1u || op == 0xD1u || op == 0xD3u) { out_size = gp_sz; out_is_write = true; return; }
+        if (op == 0xF6u) { out_size = 1u; out_is_write = (ex.modrm_reg >= 2u && ex.modrm_reg <= 3u); return; }
+        if (op == 0xF7u) { out_size = gp_sz; out_is_write = (ex.modrm_reg >= 2u && ex.modrm_reg <= 3u); return; }
+        if (op == 0xFEu) { out_size = 1u; out_is_write = true; return; }
+        if (op == 0xFFu) {
+            if (ex.modrm_reg <= 1u) { out_size = gp_sz; out_is_write = true; return; }
+            out_size = 8u;
+            out_is_write = false;
+            return;
+        }
+        if (op == 0x8Fu) { out_size = 8u; out_is_write = true; return; }
+        return;
+    }
+
+    if (!ex.is_vex && ex.map == 1u) {
+        if (op == 0xB6u || op == 0xBEu) { out_size = 1u; out_is_write = false; return; }
+        if (op == 0xB7u || op == 0xBFu) { out_size = 2u; out_is_write = false; return; }
+        if ((op >= 0x40u && op <= 0x4Fu) || op == 0xAFu || op == 0xBCu || op == 0xBDu || op == 0xB8u) {
+            out_size = gp_sz; out_is_write = false; return;
+        }
+        if (op >= 0x90u && op <= 0x9Fu) { out_size = 1u; out_is_write = true; return; }
+        if (op == 0xA3u) { out_size = gp_sz; out_is_write = false; return; }
+        if (op == 0xABu || op == 0xB3u || op == 0xBBu) { out_size = gp_sz; out_is_write = true; return; }
+        if (op == 0xBAu) { out_size = gp_sz; out_is_write = (ex.modrm_reg != 4u); return; }
+        if (op == 0xB0u || op == 0xC0u) { out_size = 1u; out_is_write = true; return; }
+        if (op == 0xB1u || op == 0xC1u) { out_size = gp_sz; out_is_write = true; return; }
+
+        const uint8_t sse_sz = ex.has_f3 ? 4u : (ex.has_f2 ? 8u : 16u);
+        if (op == 0x10u) { out_size = sse_sz; out_is_write = false; return; }
+        if (op == 0x11u) { out_size = sse_sz; out_is_write = true; return; }
+        if (op == 0x28u || op == 0x6Fu) { out_size = 16u; out_is_write = false; return; }
+        if (op == 0x29u || op == 0x7Fu) { out_size = 16u; out_is_write = true; return; }
+        if (op == 0x2Eu || op == 0x2Fu) { out_size = ex.has_66 ? 8u : 4u; out_is_write = false; return; }
+        if (op == 0x6Eu) { out_size = ex.rex_w ? 8u : 4u; out_is_write = false; return; }
+        if (op == 0x7Eu) {
+            if (ex.has_f3) { out_size = 8u; out_is_write = false; }
+            else { out_size = ex.rex_w ? 8u : 4u; out_is_write = true; }
+            return;
+        }
+        if (op == 0xD6u) { out_size = 8u; out_is_write = true; return; }
+        if (op >= 0x51u && op <= 0x5Fu) { out_size = sse_sz; out_is_write = false; return; }
+        if (op == 0x2Au || op == 0x2Cu || op == 0x2Du || op == 0x5Au || op == 0x5Bu) {
+            out_size = (ex.has_f2 || ex.has_66) ? 8u : 4u;
+            out_is_write = false;
+            return;
+        }
+        return;
+    }
+
+    if (ex.is_vex && ex.map == 1u) {
+        const uint8_t vex_sz = (ex.vex_pp == 2u) ? 4u : ((ex.vex_pp == 3u) ? 8u : (ex.vex_l ? 32u : 16u));
+        if (op == 0x10u || op == 0x28u || op == 0x6Fu || (op >= 0x51u && op <= 0x5Fu)) {
+            out_size = vex_sz; out_is_write = false; return;
+        }
+        if (op == 0x11u || op == 0x29u || op == 0x7Fu) {
+            out_size = vex_sz; out_is_write = true; return;
+        }
+        if (op == 0x2Eu || op == 0x2Fu) { out_size = (ex.vex_pp == 1u) ? 8u : 4u; out_is_write = false; return; }
+        if (op == 0x6Eu) { out_size = ex.rex_w ? 8u : 4u; out_is_write = false; return; }
+        if (op == 0x7Eu) {
+            if (ex.vex_pp == 2u) { out_size = 8u; out_is_write = false; }
+            else { out_size = ex.rex_w ? 8u : 4u; out_is_write = true; }
+            return;
+        }
+        if (op == 0xD6u) { out_size = 8u; out_is_write = true; return; }
+    }
+}
+
+void StepAffineInsn(const DecodedX64Ex& ex,
+                    const uint8_t* insn_bytes,
+                    uint32_t insn_rva,
+                    AffineState& st) noexcept {
+    if (ex.base.is_endbr64) return;
+    const uint8_t op = ex.op;
+
+    auto kill_gpr = [&st](uint8_t r) noexcept {
+        if (r >= BoundedAffineSlicer::kNumGprs) return;
+        st.gpr[r] = AffineVal{};
+        if (r == 4u) {
+            st.rsp_valid = false;
+            st.InvalidateAllStack();
+        } else if (r == 5u) {
+            st.has_rbp_frame = false;
+        }
+    };
+
+    auto invalidate_stack_if_mem_write = [&]() noexcept {
+        if (!ex.is_mem) return;
+        uint8_t acc_sz = 0u;
+        bool is_write = false;
+        ClassifyMemAccess(ex, acc_sz, is_write);
+        if (!is_write) return;
+        if (!ex.base.has_rip_rel && ex.base.base_reg == 4u) {
+            if (!ex.has_index && st.rsp_valid && !(ex.base.is_evex && ex.mod == 1u)) {
+                st.InvalidateStackRange(st.rsp_delta + ex.base.disp32, acc_sz);
+            } else {
+                st.InvalidateAllStack();
+            }
+        } else if (!ex.base.has_rip_rel && ex.base.base_reg == 5u && st.has_rbp_frame) {
+            if (!ex.has_index && !(ex.base.is_evex && ex.mod == 1u)) {
+                st.InvalidateStackRange(st.rbp_delta + ex.base.disp32, acc_sz);
+            } else {
+                st.InvalidateAllStack();
+            }
+        }
+    };
+
+    // Direct / indirect CALL clobbers Win64 volatile registers.
+    if (!ex.is_vex && ex.map == 0u &&
+        (op == 0xE8u || (op == 0xFFu && (ex.modrm_reg == 2u || ex.modrm_reg == 3u)))) {
+        st.ClobberWin64Volatile();
+        return;
+    }
+
+    if (ex.is_vex) {
+        invalidate_stack_if_mem_write();
+        // VEX instructions primarily touch XMM/YMM/ZMM; only BMI/VEX GPR instructions write GPRs.
+        if (ex.map == 2u && ex.base.modrm_off != 0u) {
+            kill_gpr(ex.reg_field);
+        }
+        return;
+    }
+
+    if (ex.map == 0u) {
+        // NOP / INT3 / RET / branches
+        if ((op == 0x90u && !ex.rex_b) || op == 0xCCu || op == 0xC2u || op == 0xC3u ||
+            op == 0xE9u || op == 0xEBu || (op >= 0x70u && op <= 0x7Fu)) {
+            return;
+        }
+
+        // LEAVE (C9): mov rsp, rbp; pop rbp
+        if (op == 0xC9u) {
+            if (st.has_rbp_frame) {
+                st.rsp_delta = st.rbp_delta + 8;
+                st.rsp_valid = true;
+            } else {
+                st.rsp_valid = false;
+                st.InvalidateAllStack();
+            }
+            st.has_rbp_frame = false;
+            st.gpr[5] = AffineVal{};
+            return;
+        }
+
+        // PUSH reg (50..57)
+        if (op >= 0x50u && op <= 0x57u) {
+            const uint8_t r = static_cast<uint8_t>((op - 0x50u) | (ex.rex_b ? 8u : 0u));
+            if (st.rsp_valid) {
+                st.rsp_delta -= 8;
+                st.InvalidateStackRange(st.rsp_delta, 8u);
+                st.StoreStack(st.rsp_delta, st.gpr[r]);
+            }
+            return;
+        }
+        // POP reg (58..5F)
+        if (op >= 0x58u && op <= 0x5Fu) {
+            const uint8_t r = static_cast<uint8_t>((op - 0x58u) | (ex.rex_b ? 8u : 0u));
+            if (r == 4u) {
+                kill_gpr(4u);
+                return;
+            }
+            if (st.rsp_valid) {
+                st.gpr[r] = st.LoadStack(st.rsp_delta);
+                st.rsp_delta += 8;
+            } else {
+                st.gpr[r] = AffineVal{};
+            }
+            if (r == 5u) st.has_rbp_frame = false;
+            return;
+        }
+        // PUSH imm (68 / 6A)
+        if (op == 0x68u || op == 0x6Au) {
+            if (st.rsp_valid) {
+                st.rsp_delta -= 8;
+                st.InvalidateStackRange(st.rsp_delta, 8u);
+                st.StoreStack(st.rsp_delta, AffineVal{});
+            }
+            return;
+        }
+        // POP r/m64 (8F /0): invalidate rsp_delta & stack conservatively
+        if (op == 0x8Fu) {
+            st.rsp_valid = false;
+            st.InvalidateAllStack();
+            if (!ex.is_mem) {
+                kill_gpr(ex.rm_field);
+            }
+            return;
+        }
+
+        // MOV r/m, r (89)
+        if (op == 0x89u) {
+            if (!ex.is_mem) {
+                const uint8_t dst = ex.rm_field;
+                const uint8_t src = ex.reg_field;
+                if (ex.rex_w) {
+                    if (dst == 5u && src == 4u) {
+                        st.has_rbp_frame = st.rsp_valid;
+                        st.rbp_delta = st.rsp_delta;
+                        st.gpr[5] = AffineVal{};
+                    } else if (dst == 4u && src == 5u && st.has_rbp_frame) {
+                        st.rsp_delta = st.rbp_delta;
+                        st.rsp_valid = true;
+                        st.gpr[4] = AffineVal{};
+                    } else if (dst == 4u) {
+                        kill_gpr(4u);
+                    } else {
+                        st.gpr[dst] = st.gpr[src];
+                        if (dst == 5u) st.has_rbp_frame = false;
+                    }
+                } else {
+                    kill_gpr(dst);
+                }
+            } else if (ex.rex_w && !ex.has_index && !ex.base.has_rip_rel &&
+                       ex.base.base_reg == 4u && st.rsp_valid) {
+                const int64_t foff = st.rsp_delta + ex.base.disp32;
+                st.InvalidateStackRange(foff, 8u);
+                st.StoreStack(foff, st.gpr[ex.reg_field]);
+            } else if (ex.rex_w && !ex.has_index && !ex.base.has_rip_rel &&
+                       ex.base.base_reg == 5u && st.has_rbp_frame) {
+                const int64_t foff = st.rbp_delta + ex.base.disp32;
+                st.InvalidateStackRange(foff, 8u);
+                st.StoreStack(foff, st.gpr[ex.reg_field]);
+            } else {
+                invalidate_stack_if_mem_write();
+            }
+            return;
+        }
+
+        // MOV r, r/m (8B)
+        if (op == 0x8Bu) {
+            const uint8_t dst = ex.reg_field;
+            if (!ex.is_mem) {
+                const uint8_t src = ex.rm_field;
+                if (ex.rex_w) {
+                    if (dst == 5u && src == 4u) {
+                        st.has_rbp_frame = st.rsp_valid;
+                        st.rbp_delta = st.rsp_delta;
+                        st.gpr[5] = AffineVal{};
+                    } else if (dst == 4u && src == 5u && st.has_rbp_frame) {
+                        st.rsp_delta = st.rbp_delta;
+                        st.rsp_valid = true;
+                        st.gpr[4] = AffineVal{};
+                    } else if (dst == 4u) {
+                        kill_gpr(4u);
+                    } else {
+                        st.gpr[dst] = st.gpr[src];
+                        if (dst == 5u) st.has_rbp_frame = false;
+                    }
+                } else {
+                    kill_gpr(dst);
+                }
+                return;
+            }
+            // Memory load into dst
+            if (dst == 4u || !ex.rex_w) {
+                kill_gpr(dst);
+                return;
+            }
+            if (ex.base.has_rip_rel && ex.base.disp_size == 4u) {
+                const int64_t tgt = static_cast<int64_t>(insn_rva) + ex.base.len + ex.base.disp32;
+                if (tgt >= 0 && tgt <= 0x7FFFFFFFLL) {
+                    AffineVal v{};
+                    v.kind = AffineBaseKind::Global;
+                    v.root_reg = 0xFFu;
+                    v.deref_lvl = 1u;
+                    v.off[0] = static_cast<int32_t>(tgt);
+                    st.gpr[dst] = v;
+                } else {
+                    st.gpr[dst] = AffineVal{};
+                }
+            } else if (!ex.has_index && ex.base.base_reg == 4u) {
+                st.gpr[dst] = st.rsp_valid ? st.LoadStack(st.rsp_delta + ex.base.disp32) : AffineVal{};
+            } else if (!ex.has_index && ex.base.base_reg == 5u && st.has_rbp_frame) {
+                st.gpr[dst] = st.LoadStack(st.rbp_delta + ex.base.disp32);
+            } else if (!ex.has_index && ex.base.base_reg < BoundedAffineSlicer::kNumGprs &&
+                       st.gpr[ex.base.base_reg].kind != AffineBaseKind::Unknown) {
+                AffineVal v = st.gpr[ex.base.base_reg];
+                int32_t next_off = 0;
+                if (v.deref_lvl < 2u && CheckedAddS32(v.off[v.deref_lvl], ex.base.disp32, next_off)) {
+                    v.off[v.deref_lvl] = next_off;
+                    v.deref_lvl = static_cast<uint8_t>(v.deref_lvl + 1u);
+                    v.off[v.deref_lvl] = 0;
+                    if (v.kind == AffineBaseKind::ArgReg) v.kind = AffineBaseKind::Deref1;
+                    else if (v.kind == AffineBaseKind::Deref1) v.kind = AffineBaseKind::Deref2;
+                    st.gpr[dst] = v;
+                } else {
+                    st.gpr[dst] = AffineVal{};
+                }
+            } else {
+                st.gpr[dst] = AffineVal{};
+            }
+            if (dst == 5u) st.has_rbp_frame = false;
+            return;
+        }
+
+        // LEA r, [mem] (8D)
+        if (op == 0x8Du && ex.is_mem) {
+            const uint8_t dst = ex.reg_field;
+            if (dst == 4u) {
+                if (ex.rex_w && !ex.has_index && !ex.base.has_rip_rel &&
+                    ex.base.base_reg == 4u && st.rsp_valid) {
+                    st.rsp_delta += ex.base.disp32;
+                } else if (ex.rex_w && !ex.has_index && !ex.base.has_rip_rel &&
+                           ex.base.base_reg == 5u && st.has_rbp_frame) {
+                    st.rsp_delta = st.rbp_delta + ex.base.disp32;
+                    st.rsp_valid = true;
+                } else {
+                    st.rsp_valid = false;
+                    st.InvalidateAllStack();
+                }
+                st.gpr[4] = AffineVal{};
+                return;
+            }
+            if (dst == 5u && ex.rex_w && !ex.has_index && !ex.base.has_rip_rel &&
+                ex.base.base_reg == 4u && st.rsp_valid) {
+                st.has_rbp_frame = true;
+                st.rbp_delta = st.rsp_delta + ex.base.disp32;
+                st.gpr[5] = AffineVal{};
+                return;
+            }
+            if (ex.rex_w && ex.base.has_rip_rel && ex.base.disp_size == 4u) {
+                const int64_t tgt = static_cast<int64_t>(insn_rva) + ex.base.len + ex.base.disp32;
+                if (tgt >= 0 && tgt <= 0x7FFFFFFFLL) {
+                    AffineVal v{};
+                    v.kind = AffineBaseKind::Global;
+                    v.root_reg = 0xFFu;
+                    v.deref_lvl = 0u;
+                    v.off[0] = static_cast<int32_t>(tgt);
+                    st.gpr[dst] = v;
+                } else {
+                    st.gpr[dst] = AffineVal{};
+                }
+            } else if (ex.rex_w && !ex.has_index && !ex.base.has_rip_rel &&
+                       ex.base.base_reg < BoundedAffineSlicer::kNumGprs &&
+                       st.gpr[ex.base.base_reg].kind != AffineBaseKind::Unknown) {
+                AffineVal v = st.gpr[ex.base.base_reg];
+                int32_t next_off = 0;
+                if (v.deref_lvl < 3u && CheckedAddS32(v.off[v.deref_lvl], ex.base.disp32, next_off)) {
+                    v.off[v.deref_lvl] = next_off;
+                    st.gpr[dst] = v;
+                } else {
+                    st.gpr[dst] = AffineVal{};
+                }
+            } else {
+                st.gpr[dst] = AffineVal{};
+            }
+            if (dst == 5u) st.has_rbp_frame = false;
+            return;
+        }
+
+        // ADD / SUB / AND / OR / XOR / CMP imm (81 / 83)
+        if (op == 0x81u || op == 0x83u) {
+            if (ex.modrm_reg == 7u) return; // CMP
+            if (ex.is_mem) {
+                invalidate_stack_if_mem_write();
+                return;
+            }
+            const uint8_t dst = ex.rm_field;
+            if ((ex.modrm_reg == 0u || ex.modrm_reg == 5u) && ex.rex_w) {
+                int64_t imm = 0;
+                if (op == 0x83u && ex.base.imm_size == 1u) {
+                    imm = static_cast<int8_t>(insn_bytes[ex.base.imm_off]);
+                } else if (op == 0x81u && ex.base.imm_size == 4u) {
+                    imm = sig_x64::ReadS32(insn_bytes + ex.base.imm_off);
+                } else {
+                    kill_gpr(dst);
+                    return;
+                }
+                const int64_t delta = (ex.modrm_reg == 5u) ? -imm : imm;
+                if (dst == 4u) {
+                    if (st.rsp_valid) st.rsp_delta += delta;
+                } else if (st.gpr[dst].kind != AffineBaseKind::Unknown &&
+                           delta >= std::numeric_limits<int32_t>::min() &&
+                           delta <= std::numeric_limits<int32_t>::max()) {
+                    int32_t next_off = 0;
+                    if (CheckedAddS32(st.gpr[dst].off[st.gpr[dst].deref_lvl],
+                                      static_cast<int32_t>(delta), next_off)) {
+                        st.gpr[dst].off[st.gpr[dst].deref_lvl] = next_off;
+                    } else {
+                        st.gpr[dst] = AffineVal{};
+                    }
+                } else {
+                    st.gpr[dst] = AffineVal{};
+                }
+                if (dst == 5u) st.has_rbp_frame = false;
+            } else {
+                // Covers AND rsp, imm (stack alignment) and all non-affine ALU imm ops.
+                kill_gpr(dst);
+            }
+            return;
+        }
+
+        // ADD/SUB RAX, imm32 (05 / 2D)
+        if ((op == 0x05u || op == 0x2Du) && ex.base.imm_size == 4u) {
+            if (ex.rex_w && st.gpr[0].kind != AffineBaseKind::Unknown) {
+                const int64_t imm = sig_x64::ReadS32(insn_bytes + ex.base.imm_off);
+                const int64_t delta = (op == 0x2Du) ? -imm : imm;
+                int32_t next_off = 0;
+                if (delta >= std::numeric_limits<int32_t>::min() &&
+                    delta <= std::numeric_limits<int32_t>::max() &&
+                    CheckedAddS32(st.gpr[0].off[st.gpr[0].deref_lvl],
+                                  static_cast<int32_t>(delta), next_off)) {
+                    st.gpr[0].off[st.gpr[0].deref_lvl] = next_off;
+                } else {
+                    st.gpr[0] = AffineVal{};
+                }
+            } else {
+                st.gpr[0] = AffineVal{};
+            }
+            return;
+        }
+
+        // Flags-only CMP / TEST
+        if ((op >= 0x38u && op <= 0x3Du) || op == 0x84u || op == 0x85u ||
+            op == 0xA8u || op == 0xA9u ||
+            (op == 0x80u && ex.modrm_reg == 7u) ||
+            ((op == 0xF6u || op == 0xF7u) && ex.modrm_reg <= 1u)) {
+            return;
+        }
+
+        // MOV imm -> reg (B0..BF)
+        if (op >= 0xB0u && op <= 0xBFu) {
+            const uint8_t raw_dst = static_cast<uint8_t>(
+                ((op >= 0xB8u) ? (op - 0xB8u) : (op - 0xB0u)) | (ex.rex_b ? 8u : 0u));
+            const uint8_t dst = (op <= 0xB7u) ? NormalizeGpr8(raw_dst, ex.has_rex) : raw_dst;
+            kill_gpr(dst);
+            return;
+        }
+
+        // Conservative kill for remaining map-0 GPR / stack writers
+        if (op == 0x8Au) {
+            kill_gpr(NormalizeGpr8(ex.reg_field, ex.has_rex));
+            return;
+        }
+        if (op == 0x63u || op == 0x69u || op == 0x6Bu) {
+            kill_gpr(ex.reg_field);
+            return;
+        }
+        if (op == 0x88u || op == 0xC6u || op == 0x80u || op == 0xC0u ||
+            op == 0xD0u || op == 0xD2u || op == 0xFEu) {
+            if (ex.is_mem) {
+                invalidate_stack_if_mem_write();
+            } else {
+                kill_gpr(NormalizeGpr8(ex.rm_field, ex.has_rex));
+            }
+            return;
+        }
+        if (op == 0xC7u || op == 0xC1u || op == 0xD1u || op == 0xD3u) {
+            if (ex.is_mem) {
+                invalidate_stack_if_mem_write();
+            } else {
+                kill_gpr(ex.rm_field);
+            }
+            return;
+        }
+        if (op == 0xFFu) {
+            if (ex.modrm_reg <= 1u) {
+                if (ex.is_mem) {
+                    invalidate_stack_if_mem_write();
+                } else {
+                    const uint8_t dst = ex.rm_field;
+                    if (dst == 4u) {
+                        kill_gpr(4u);
+                    } else if (ex.rex_w && st.gpr[dst].kind != AffineBaseKind::Unknown) {
+                        const int32_t d = (ex.modrm_reg == 0u) ? 1 : -1;
+                        int32_t next_off = 0;
+                        if (CheckedAddS32(st.gpr[dst].off[st.gpr[dst].deref_lvl], d, next_off)) {
+                            st.gpr[dst].off[st.gpr[dst].deref_lvl] = next_off;
+                        } else {
+                            st.gpr[dst] = AffineVal{};
+                        }
+                    } else {
+                        st.gpr[dst] = AffineVal{};
+                    }
+                    if (dst == 5u) st.has_rbp_frame = false;
+                }
+            } else if (ex.modrm_reg == 6u) {
+                if (st.rsp_valid) {
+                    st.rsp_delta -= 8;
+                    st.InvalidateStackRange(st.rsp_delta, 8u);
+                    st.StoreStack(st.rsp_delta, AffineVal{});
+                }
+            }
+            return;
+        }
+        if (op < 0x38u) {
+            const uint8_t low = static_cast<uint8_t>(op & 7u);
+            if (low == 0u || low == 1u) {
+                if (ex.is_mem) {
+                    invalidate_stack_if_mem_write();
+                } else {
+                    const uint8_t dst = (low == 0u) ? NormalizeGpr8(ex.rm_field, ex.has_rex) : ex.rm_field;
+                    kill_gpr(dst);
+                }
+            } else if (low == 2u || low == 3u) {
+                const uint8_t dst = (low == 2u) ? NormalizeGpr8(ex.reg_field, ex.has_rex) : ex.reg_field;
+                kill_gpr(dst);
+            } else if (low == 4u || low == 5u) {
+                st.gpr[0] = AffineVal{};
+            }
+            return;
+        }
+        if (op == 0x86u || op == 0x87u) {
+            if (ex.is_mem) {
+                invalidate_stack_if_mem_write();
+                const uint8_t r = (op == 0x86u) ? NormalizeGpr8(ex.reg_field, ex.has_rex) : ex.reg_field;
+                kill_gpr(r);
+            } else if (ex.rex_w && op == 0x87u && ex.reg_field != 4u && ex.rm_field != 4u) {
+                std::swap(st.gpr[ex.reg_field], st.gpr[ex.rm_field]);
+                if (ex.reg_field == 5u || ex.rm_field == 5u) st.has_rbp_frame = false;
+            } else {
+                const uint8_t r1 = (op == 0x86u) ? NormalizeGpr8(ex.reg_field, ex.has_rex) : ex.reg_field;
+                const uint8_t r2 = (op == 0x86u) ? NormalizeGpr8(ex.rm_field, ex.has_rex) : ex.rm_field;
+                kill_gpr(r1);
+                kill_gpr(r2);
+            }
+            return;
+        }
+        if (op >= 0x90u && op <= 0x97u) {
+            const uint8_t r = static_cast<uint8_t>((op - 0x90u) | (ex.rex_b ? 8u : 0u));
+            kill_gpr(0u);
+            kill_gpr(r);
+            return;
+        }
+        if (op == 0x98u) { st.gpr[0] = AffineVal{}; return; }
+        if (op == 0x99u) { st.gpr[2] = AffineVal{}; return; }
+        if (op == 0xF6u || op == 0xF7u) {
+            if (ex.modrm_reg <= 3u) {
+                if (ex.is_mem) {
+                    invalidate_stack_if_mem_write();
+                } else {
+                    const uint8_t dst = (op == 0xF6u) ? NormalizeGpr8(ex.rm_field, ex.has_rex) : ex.rm_field;
+                    kill_gpr(dst);
+                }
+            } else {
+                st.gpr[0] = AffineVal{};
+                st.gpr[2] = AffineVal{};
+            }
+            return;
+        }
+        invalidate_stack_if_mem_write();
+        return;
+    }
+
+    if (ex.map == 1u) {
+        if (op == 0x1Fu || (op >= 0x80u && op <= 0x8Fu)) return;
+        invalidate_stack_if_mem_write();
+        if ((op >= 0x40u && op <= 0x4Fu) || op == 0xAFu || op == 0xB6u || op == 0xB7u ||
+            op == 0xB8u || op == 0xBCu || op == 0xBDu || op == 0xBEu || op == 0xBFu ||
+            op == 0x2Cu || op == 0x2Du || op == 0x50u || op == 0xD7u) {
+            kill_gpr(ex.reg_field);
+            return;
+        }
+        if (op >= 0x90u && op <= 0x9Fu) {
+            if (!ex.is_mem) kill_gpr(NormalizeGpr8(ex.rm_field, ex.has_rex));
+            return;
+        }
+        if (op == 0x7Eu && !ex.has_f3 && !ex.is_mem) {
+            kill_gpr(ex.rm_field);
+            return;
+        }
+        if (op >= 0xC8u && op <= 0xCFu) {
+            const uint8_t r = static_cast<uint8_t>((op - 0xC8u) | (ex.rex_b ? 8u : 0u));
+            kill_gpr(r);
+            return;
+        }
+        if (op == 0xB0u || op == 0xB1u) {
+            st.gpr[0] = AffineVal{};
+            if (!ex.is_mem) {
+                const uint8_t dst = (op == 0xB0u) ? NormalizeGpr8(ex.rm_field, ex.has_rex) : ex.rm_field;
+                kill_gpr(dst);
+            }
+            return;
+        }
+        if (op == 0xC0u || op == 0xC1u) {
+            const uint8_t r1 = (op == 0xC0u) ? NormalizeGpr8(ex.reg_field, ex.has_rex) : ex.reg_field;
+            kill_gpr(r1);
+            if (!ex.is_mem) {
+                const uint8_t r2 = (op == 0xC0u) ? NormalizeGpr8(ex.rm_field, ex.has_rex) : ex.rm_field;
+                kill_gpr(r2);
+            }
+            return;
+        }
+        return;
+    }
+
+    invalidate_stack_if_mem_write();
+}
+
+// ============================================================================
+// Minimal Hardened JSON DOM for OverrideTable (depth <= 8, keys <= 512, <= 256KB)
+// ============================================================================
+
+struct JsonVal {
+    enum class Kind : uint8_t { Null, Bool, Int, Str, Arr, Obj };
+    Kind kind = Kind::Null;
+    bool bval = false;
+    uint64_t uval = 0u;
+    bool is_neg = false;
+    bool is_float = false;
+    std::string sval;
+    std::vector<JsonVal> arr;
+    std::vector<std::pair<std::string, JsonVal>> obj;
+
+    const JsonVal* Find(const char* key) const noexcept {
+        if (kind != Kind::Obj || !key) return nullptr;
+        for (const auto& kv : obj) {
+            if (kv.first == key) return &kv.second;
+        }
+        return nullptr;
+    }
+};
+
+class HardenedJsonParser {
+public:
+    static constexpr uint32_t kMaxDepth = 8u;
+    static constexpr uint32_t kMaxKeys  = 512u;
+    static constexpr uint32_t kMaxNodes = 4096u;
+
+    HardenedJsonParser(const char* data, size_t len) noexcept
+        : data_(data), len_(len), pos_(0u), key_count_(0u), node_count_(0u) {
+        // Strip optional UTF-8 BOM
+        if (len_ >= 3u &&
+            static_cast<uint8_t>(data_[0]) == 0xEFu &&
+            static_cast<uint8_t>(data_[1]) == 0xBBu &&
+            static_cast<uint8_t>(data_[2]) == 0xBFu) {
+            pos_ = 3u;
+        }
+    }
+
+    bool ParseRootObject(JsonVal& out) {
+        SkipWs();
+        if (pos_ >= len_ || data_[pos_] != '{') return false;
+        if (++node_count_ > kMaxNodes) return false;
+        if (!ParseObject(out, 1u)) return false;
+        SkipWs();
+        return pos_ == len_;
+    }
+
+private:
+    void SkipWs() noexcept {
+        while (pos_ < len_) {
+            const char c = data_[pos_];
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                ++pos_;
+            } else {
+                break;
+            }
+        }
+    }
+
+    bool ParseValue(JsonVal& out, uint32_t depth) {
+        if (depth > kMaxDepth) return false;
+        if (++node_count_ > kMaxNodes) return false;
+        SkipWs();
+        if (pos_ >= len_) return false;
+        const char c = data_[pos_];
+        if (c == '{') return ParseObject(out, depth);
+        if (c == '[') return ParseArray(out, depth);
+        if (c == '"') {
+            out = JsonVal{};
+            out.kind = JsonVal::Kind::Str;
+            return ParseString(out.sval);
+        }
+        if (c == 't') {
+            if (pos_ + 4u <= len_ && std::memcmp(data_ + pos_, "true", 4u) == 0) {
+                pos_ += 4u;
+                out = JsonVal{};
+                out.kind = JsonVal::Kind::Bool;
+                out.bval = true;
+                return true;
+            }
+            return false;
+        }
+        if (c == 'f') {
+            if (pos_ + 5u <= len_ && std::memcmp(data_ + pos_, "false", 5u) == 0) {
+                pos_ += 5u;
+                out = JsonVal{};
+                out.kind = JsonVal::Kind::Bool;
+                out.bval = false;
+                return true;
+            }
+            return false;
+        }
+        if (c == 'n') {
+            if (pos_ + 4u <= len_ && std::memcmp(data_ + pos_, "null", 4u) == 0) {
+                pos_ += 4u;
+                out = JsonVal{};
+                out.kind = JsonVal::Kind::Null;
+                return true;
+            }
+            return false;
+        }
+        if (c == '-' || (c >= '0' && c <= '9')) {
+            return ParseNumber(out);
+        }
+        return false;
+    }
+
+    bool ParseObject(JsonVal& out, uint32_t depth) {
+        if (depth > kMaxDepth) return false;
+        if (pos_ >= len_ || data_[pos_] != '{') return false;
+        ++pos_;
+        out = JsonVal{};
+        out.kind = JsonVal::Kind::Obj;
+        SkipWs();
+        if (pos_ < len_ && data_[pos_] == '}') {
+            ++pos_;
+            return true;
+        }
+        for (;;) {
+            SkipWs();
+            if (pos_ >= len_ || data_[pos_] != '"') return false;
+            std::string key;
+            if (!ParseString(key)) return false;
+            ++key_count_;
+            if (key_count_ > kMaxKeys) return false;
+
+            SkipWs();
+            if (pos_ >= len_ || data_[pos_] != ':') return false;
+            ++pos_;
+
+            JsonVal val;
+            if (!ParseValue(val, depth + 1u)) return false;
+            for (const auto& existing : out.obj) {
+                if (existing.first == key) return false; // Reject duplicate JSON object keys
+            }
+            out.obj.emplace_back(std::move(key), std::move(val));
+
+            SkipWs();
+            if (pos_ >= len_) return false;
+            if (data_[pos_] == '}') {
+                ++pos_;
+                return true;
+            }
+            if (data_[pos_] != ',') return false;
+            ++pos_;
+        }
+    }
+
+    bool ParseArray(JsonVal& out, uint32_t depth) {
+        if (depth > kMaxDepth) return false;
+        if (pos_ >= len_ || data_[pos_] != '[') return false;
+        ++pos_;
+        out = JsonVal{};
+        out.kind = JsonVal::Kind::Arr;
+        SkipWs();
+        if (pos_ < len_ && data_[pos_] == ']') {
+            ++pos_;
+            return true;
+        }
+        for (;;) {
+            if (out.arr.size() >= 1024u) return false;
+            JsonVal elem;
+            if (!ParseValue(elem, depth + 1u)) return false;
+            out.arr.push_back(std::move(elem));
+
+            SkipWs();
+            if (pos_ >= len_) return false;
+            if (data_[pos_] == ']') {
+                ++pos_;
+                return true;
+            }
+            if (data_[pos_] != ',') return false;
+            ++pos_;
+        }
+    }
+
+    bool ParseString(std::string& out) {
+        out.clear();
+        if (pos_ >= len_ || data_[pos_] != '"') return false;
+        ++pos_;
+        while (pos_ < len_) {
+            const unsigned char ch = static_cast<unsigned char>(data_[pos_++]);
+            if (ch == '"') return true;
+            if (ch < 0x20u) return false;
+            if (ch != '\\') {
+                out.push_back(static_cast<char>(ch));
+                continue;
+            }
+            if (pos_ >= len_) return false;
+            const char esc = data_[pos_++];
+            switch (esc) {
+                case '"':  out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/':  out.push_back('/'); break;
+                case 'b':  out.push_back('\b'); break;
+                case 'f':  out.push_back('\f'); break;
+                case 'n':  out.push_back('\n'); break;
+                case 'r':  out.push_back('\r'); break;
+                case 't':  out.push_back('\t'); break;
+                case 'u': {
+                    if (pos_ + 4u > len_) return false;
+                    uint32_t cp = 0u;
+                    for (int k = 0; k < 4; ++k) {
+                        const int nib = HexCharToNibble(data_[pos_++]);
+                        if (nib < 0) return false;
+                        cp = (cp << 4) | static_cast<uint32_t>(nib);
+                    }
+                    if (cp == 0u) return false; // Reject embedded NUL (\u0000)
+                    if (cp < 0x80u) {
+                        out.push_back(static_cast<char>(cp));
+                    } else if (cp < 0x800u) {
+                        out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+                        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                    } else {
+                        out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+                        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                    }
+                    break;
+                }
+                default:
+                    return false;
+            }
+        }
+        return false;
+    }
+
+    bool ParseNumber(JsonVal& out) {
+        out = JsonVal{};
+        out.kind = JsonVal::Kind::Int;
+        if (pos_ < len_ && data_[pos_] == '-') {
+            out.is_neg = true;
+            ++pos_;
+        }
+        if (pos_ >= len_ || data_[pos_] < '0' || data_[pos_] > '9') return false;
+        uint64_t v = 0u;
+        if (data_[pos_] == '0') {
+            ++pos_;
+            if (pos_ < len_ && data_[pos_] >= '0' && data_[pos_] <= '9') return false;
+        } else {
+            while (pos_ < len_ && data_[pos_] >= '0' && data_[pos_] <= '9') {
+                const uint64_t d = static_cast<uint64_t>(data_[pos_++] - '0');
+                if (v > (std::numeric_limits<uint64_t>::max() - d) / 10u) return false;
+                v = v * 10u + d;
+            }
+        }
+        // Accept fractional/exponent numbers in metadata fields (e.g. confidence: 0.99)
+        if (pos_ < len_ && data_[pos_] == '.') {
+            out.is_float = true;
+            ++pos_;
+            if (pos_ >= len_ || data_[pos_] < '0' || data_[pos_] > '9') return false;
+            while (pos_ < len_ && data_[pos_] >= '0' && data_[pos_] <= '9') ++pos_;
+        }
+        if (pos_ < len_ && (data_[pos_] == 'e' || data_[pos_] == 'E')) {
+            out.is_float = true;
+            ++pos_;
+            if (pos_ < len_ && (data_[pos_] == '+' || data_[pos_] == '-')) ++pos_;
+            if (pos_ >= len_ || data_[pos_] < '0' || data_[pos_] > '9') return false;
+            while (pos_ < len_ && data_[pos_] >= '0' && data_[pos_] <= '9') ++pos_;
+        }
+        out.uval = v;
+        return true;
+    }
+
+    const char* data_;
+    size_t      len_;
+    size_t      pos_;
+    uint32_t    key_count_;
+    uint32_t    node_count_;
+};
+
+bool ParseJsonU32(const JsonVal& jv, uint32_t& out) noexcept {
+    if (jv.kind == JsonVal::Kind::Int) {
+        if (jv.is_neg || jv.is_float || jv.uval > 0xFFFFFFFFULL) return false;
+        out = static_cast<uint32_t>(jv.uval);
+        return true;
+    }
+    if (jv.kind == JsonVal::Kind::Str) {
+        const std::string& s = jv.sval;
+        if (s.empty()) return false;
+        size_t i = 0u;
+        uint32_t base = 10u;
+        if (s.size() > 2u && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+            base = 16u;
+            i = 2u;
+        }
+        if (i >= s.size()) return false;
+        uint64_t val = 0u;
+        for (; i < s.size(); ++i) {
+            const int d = (base == 16u) ? HexCharToNibble(s[i])
+                                        : ((s[i] >= '0' && s[i] <= '9') ? (s[i] - '0') : -1);
+            if (d < 0) return false;
+            val = val * base + static_cast<uint64_t>(d);
+            if (val > 0xFFFFFFFFULL) return false;
+        }
+        out = static_cast<uint32_t>(val);
+        return true;
+    }
+    return false;
+}
+
+bool ParseHexByteString(const std::string& s, uint8_t out_bytes[16], uint8_t& out_len) noexcept {
+    out_len = 0u;
+    size_t i = 0u;
+    while (i < s.size()) {
+        while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == ',' || s[i] == '-')) ++i;
+        if (i >= s.size()) break;
+        if (i + 1u < s.size() && s[i] == '0' && (s[i + 1u] == 'x' || s[i + 1u] == 'X')) {
+            i += 2u;
+        }
+        if (i + 1u >= s.size()) return false;
+        const int hi = HexCharToNibble(s[i]);
+        const int lo = HexCharToNibble(s[i + 1u]);
+        if (hi < 0 || lo < 0) return false;
+        if (out_len >= 16u) return false;
+        out_bytes[out_len++] = static_cast<uint8_t>((hi << 4) | lo);
+        i += 2u;
+    }
+    return out_len >= 1u;
+}
+
+// ============================================================================
+// RvaDiskCache v4 binary structures & path builder
+// ============================================================================
+
+#pragma pack(push, 1)
+struct CacheHeaderV4 {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t crc32;
+    uint32_t pe_timestamp;
+    uint32_t pe_size_of_image;
+    uint32_t pe_checksum;
+    uint8_t  header_sha256[32];
+    uint64_t table_hash;
+    uint32_t rva_count;
+    uint32_t off_count;
+    uint32_t extra_bytes;
+    uint32_t anchor_count;
+};
+
+struct CacheAnchorDisk {
+    uint32_t rva;
+    uint8_t  len;
+    uint8_t  pad[3];
+    uint8_t  bytes[16];
+};
+#pragma pack(pop)
+
+void BuildCacheFilePathV4(const wchar_t* cache_dir,
+                          const wchar_t* file_prefix,
+                          const PeFingerprint& fp,
+                          wchar_t* out_path,
+                          size_t out_chars) noexcept {
+    const size_t dir_len = std::wcslen(cache_dir);
+    const wchar_t* sep = (dir_len > 0u && (cache_dir[dir_len - 1u] == L'\\' || cache_dir[dir_len - 1u] == L'/'))
+                             ? L""
+                             : L"\\";
+    const wchar_t* pfx = (file_prefix && file_prefix[0]) ? file_prefix : L"sigs";
+    uint64_t sha_hi = 0ULL;
+    for (int i = 0; i < 8; ++i) {
+        sha_hi = (sha_hi << 8) | fp.header_sha256.bytes[i];
+    }
+    _snwprintf_s(out_path, out_chars, _TRUNCATE, L"%s%s%s_v4_%08X_%016llX.cache",
+                 cache_dir, sep, pfx, fp.size_of_image,
+                 static_cast<unsigned long long>(sha_hi));
+}
+
+bool IsRvaInRealSection(const PeView& pe, uint32_t rva, size_t len) noexcept {
+    if (!pe.valid || len == 0u) return false;
+    if (!pe.all_sections.empty()) {
+        for (const auto& sec : pe.all_sections) {
+            if (sec.ContainsRva(rva, len)) return true;
+        }
+        return pe.pdata.ContainsRva(rva, len);
+    }
+    return pe.text.ContainsRva(rva, len) ||
+           pe.rdata.ContainsRva(rva, len) ||
+           pe.data.ContainsRva(rva, len) ||
+           pe.pdata.ContainsRva(rva, len);
+}
+
+bool IsValidSymbolOverrideSectionRva(const PeView& pe, uint32_t rva) noexcept {
+    if (!pe.valid || rva == 0u || rva >= pe.size_of_image) return false;
+    auto is_code_or_data_sec = [](const PeSection& sec) noexcept -> bool {
+        if (std::strcmp(sec.name, ".rsrc") == 0 ||
+            std::strcmp(sec.name, ".reloc") == 0 ||
+            std::strcmp(sec.name, ".pdata") == 0) {
+            return false;
+        }
+        if ((sec.characteristics & IMAGE_SCN_MEM_DISCARDABLE) != 0u) {
+            return false;
+        }
+        return (sec.characteristics & (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE)) != 0u;
+    };
+    if (!pe.all_sections.empty()) {
+        for (const auto& sec : pe.all_sections) {
+            if (sec.ContainsRva(rva, 1u) && is_code_or_data_sec(sec)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return pe.text.ContainsRva(rva, 1u) ||
+           pe.rdata.ContainsRva(rva, 1u) ||
+           pe.data.ContainsRva(rva, 1u);
+}
+
+bool ResolveVtableSiblingFromHits(const PeView& pe,
+                                  uint32_t anchor_fn_rva,
+                                  uint32_t ref_wrapper_fn_rva,
+                                  int32_t  rel_slot,
+                                  const std::vector<uint32_t>& anchor_hits,
+                                  uint32_t& out_target_rva,
+                                  uint32_t* out_vtbl_slot_rva) {
+    out_target_rva = 0u;
+    if (out_vtbl_slot_rva) *out_vtbl_slot_rva = 0u;
+    if (anchor_hits.empty()) return false;
+
+    auto read_vtable_fn = [&pe](int64_t slot_rva_s64, uint32_t& out_fn) noexcept -> bool {
+        if (slot_rva_s64 < 0 || slot_rva_s64 > 0xFFFFFFFFLL) return false;
+        const uint32_t srva = static_cast<uint32_t>(slot_rva_s64);
+        if (!pe.IsRdataRva(srva, 8u)) return false;
+        uint32_t fn_rva = 0u;
+        if (!pe.ReadPtrRva(srva, fn_rva)) return false;
+        if (!pe.IsExecRva(fn_rva)) return false;
+        // Reject mid-function pointers, while allowing Win64 ABI leaf functions / MSVC this-adjustor thunks
+        // which legitimately have no .pdata RUNTIME_FUNCTION entry.
+        uint32_t fn_b = 0u, fn_e = 0u;
+        if (pe.LookupFunction(fn_rva, fn_b, fn_e) && fn_b != fn_rva) return false;
+        out_fn = fn_rva;
+        return true;
+    };
+
+    bool found_any = false;
+    uint32_t agreed_target = 0u;
+    uint32_t agreed_slot = 0u;
+
+    std::vector<uint32_t> base_slots;
+    for (uint32_t anchor_slot : anchor_hits) {
+        base_slots.clear();
+        if (ref_wrapper_fn_rva == 0u) {
+            base_slots.push_back(anchor_slot);
+        } else if (anchor_fn_rva == ref_wrapper_fn_rva) {
+            base_slots.push_back(anchor_slot);
+        } else {
+            // Scan contiguous .text-pointer vtable slots in [-32, +32] around anchor_slot
+            // and pick ONLY the unique nearest ref_wrapper_fn_rva (smallest |d|).
+            // Fail closed on equal-distance (-dist, +dist) tie.
+            int32_t best_dist = 33;
+            uint32_t best_slot = 0u;
+            bool neg_ok = true;
+            bool pos_ok = true;
+            for (int32_t dist = 1; dist <= 32 && (neg_ok || pos_ok); ++dist) {
+                bool hit_neg = false;
+                uint32_t neg_slot = 0u;
+                if (neg_ok) {
+                    uint32_t fn_rva = 0u;
+                    const int64_t s = static_cast<int64_t>(anchor_slot) - static_cast<int64_t>(dist) * 8LL;
+                    if (!read_vtable_fn(s, fn_rva)) {
+                        neg_ok = false;
+                    } else if (fn_rva == ref_wrapper_fn_rva) {
+                        hit_neg = true;
+                        neg_slot = static_cast<uint32_t>(s);
+                    }
+                }
+                bool hit_pos = false;
+                uint32_t pos_slot = 0u;
+                if (pos_ok) {
+                    uint32_t fn_rva = 0u;
+                    const int64_t s = static_cast<int64_t>(anchor_slot) + static_cast<int64_t>(dist) * 8LL;
+                    if (!read_vtable_fn(s, fn_rva)) {
+                        pos_ok = false;
+                    } else if (fn_rva == ref_wrapper_fn_rva) {
+                        hit_pos = true;
+                        pos_slot = static_cast<uint32_t>(s);
+                    }
+                }
+                if (hit_neg && hit_pos) {
+                    return false; // Fail-Closed on equal-distance (-dist, +dist) tie
+                }
+                if (hit_neg) {
+                    best_dist = dist;
+                    best_slot = neg_slot;
+                    break;
+                }
+                if (hit_pos) {
+                    best_dist = dist;
+                    best_slot = pos_slot;
+                    break;
+                }
+            }
+            if (best_dist <= 32 && best_slot != 0u) {
+                base_slots.push_back(best_slot);
+            }
+        }
+
+        for (uint32_t base_slot : base_slots) {
+            // Verify every intermediate slot up to rel_slot stays within contiguous valid vtable.
+            const int32_t step = (rel_slot >= 0) ? 1 : -1;
+            const int32_t steps = (rel_slot >= 0) ? rel_slot : -rel_slot;
+            uint32_t tgt_fn = 0u;
+            int64_t cur_slot = static_cast<int64_t>(base_slot);
+            if (steps == 0) {
+                if (!read_vtable_fn(cur_slot, tgt_fn)) return false;
+            } else {
+                for (int32_t k = 1; k <= steps; ++k) {
+                    cur_slot += static_cast<int64_t>(step) * 8LL;
+                    if (!read_vtable_fn(cur_slot, tgt_fn)) {
+                        return false; // Fail-Closed: matched vtable lacks valid sibling entry
+                    }
+                }
+            }
+
+            if (!found_any) {
+                found_any = true;
+                agreed_target = tgt_fn;
+                agreed_slot = static_cast<uint32_t>(cur_slot);
+            } else if (tgt_fn != agreed_target) {
+                return false; // Fail-Closed on ambiguity across vtables
+            }
+        }
+    }
+
+    if (!found_any) return false;
+    out_target_rva = agreed_target;
+    if (out_vtbl_slot_rva) *out_vtbl_slot_rva = agreed_slot;
+    return true;
+}
+
+} // namespace
+
+// ============================================================================
+// 2. Zero-Dependency SHA-256 + PeFingerprint
+// ============================================================================
+
+bool Sha256Digest::IsZero() const noexcept {
+    uint8_t acc = 0u;
+    for (uint8_t b : bytes) acc |= b;
+    return acc == 0u;
+}
+
+void Sha256Digest::ToHexLower(char out_hex[65]) const noexcept {
+    static constexpr char kHex[17] = "0123456789abcdef";
+    for (size_t i = 0; i < 32u; ++i) {
+        out_hex[i * 2u]      = kHex[(bytes[i] >> 4) & 0x0Fu];
+        out_hex[i * 2u + 1u] = kHex[bytes[i] & 0x0Fu];
+    }
+    out_hex[64] = '\0';
+}
+
+bool Sha256Digest::FromHex(const char* hex64) noexcept {
+    if (!hex64) return false;
+    uint8_t tmp[32]{};
+    for (size_t i = 0; i < 32u; ++i) {
+        const char c0 = hex64[i * 2u];
+        if (c0 == '\0') return false;
+        const char c1 = hex64[i * 2u + 1u];
+        if (c1 == '\0') return false;
+        const int hi = HexCharToNibble(c0);
+        const int lo = HexCharToNibble(c1);
+        if (hi < 0 || lo < 0) return false;
+        tmp[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    if (hex64[64] != '\0') return false;
+    std::memcpy(bytes, tmp, 32u);
+    return true;
+}
+
+bool Sha256Digest::operator==(const Sha256Digest& o) const noexcept {
+    return std::memcmp(bytes, o.bytes, 32u) == 0;
+}
+
+void Sha256Hasher::Reset() noexcept {
+    state_[0] = 0x6a09e667u;
+    state_[1] = 0xbb67ae85u;
+    state_[2] = 0x3c6ef372u;
+    state_[3] = 0xa54ff53au;
+    state_[4] = 0x510e527fu;
+    state_[5] = 0x9b05688cu;
+    state_[6] = 0x1f83d9abu;
+    state_[7] = 0x5be0cd19u;
+    total_bits_ = 0u;
+    buf_len_ = 0u;
+    std::memset(buf_, 0, sizeof(buf_));
+}
+
+void Sha256Hasher::Update(const void* data, size_t len) noexcept {
+    if (!data || len == 0u) return;
+    const auto* p = static_cast<const uint8_t*>(data);
+    total_bits_ += static_cast<uint64_t>(len) * 8ULL;
+
+    if (buf_len_ > 0u) {
+        const size_t need = 64u - buf_len_;
+        const size_t take = (len < need) ? len : need;
+        std::memcpy(buf_ + buf_len_, p, take);
+        buf_len_ += take;
+        p += take;
+        len -= take;
+        if (buf_len_ == 64u) {
+            Sha256CompressBlock(state_, buf_);
+            buf_len_ = 0u;
+        }
+    }
+
+    while (len >= 64u) {
+        Sha256CompressBlock(state_, p);
+        p += 64u;
+        len -= 64u;
+    }
+
+    if (len > 0u) {
+        std::memcpy(buf_, p, len);
+        buf_len_ = len;
+    }
+}
+
+Sha256Digest Sha256Hasher::Final() noexcept {
+    buf_[buf_len_++] = 0x80u;
+    if (buf_len_ > 56u) {
+        std::memset(buf_ + buf_len_, 0, 64u - buf_len_);
+        Sha256CompressBlock(state_, buf_);
+        buf_len_ = 0u;
+    }
+    std::memset(buf_ + buf_len_, 0, 56u - buf_len_);
+    for (int i = 0; i < 8; ++i) {
+        buf_[56 + i] = static_cast<uint8_t>((total_bits_ >> (56 - i * 8)) & 0xFFu);
+    }
+    Sha256CompressBlock(state_, buf_);
+
+    Sha256Digest digest{};
+    for (int i = 0; i < 8; ++i) {
+        StoreBe32(digest.bytes + static_cast<size_t>(i) * 4u, state_[i]);
+    }
+    return digest;
+}
+
+Sha256Digest Sha256(const void* data, size_t len) noexcept {
+    Sha256Hasher h;
+    h.Update(data, len);
+    return h.Final();
+}
+
+bool ComputeFileSha256(const wchar_t* file_path, Sha256Digest& out) noexcept {
+    out = Sha256Digest{};
+    if (!file_path || !file_path[0]) return false;
+
+    HANDLE h = CreateFileW(file_path, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+
+    Sha256Hasher hasher;
+    uint8_t buf[16384];
+    bool ok = true;
+    for (;;) {
+        DWORD got = 0u;
+        if (!ReadFile(h, buf, static_cast<DWORD>(sizeof(buf)), &got, nullptr)) {
+            ok = false;
+            break;
+        }
+        if (got == 0u) break;
+        hasher.Update(buf, static_cast<size_t>(got));
+    }
+    CloseHandle(h);
+    if (!ok) return false;
+    out = hasher.Final();
+    return true;
+}
+
+bool ComputePeFingerprint(const PeView& pe,
+                          PeFingerprint& out,
+                          bool compute_file_sha256,
+                          const wchar_t* optional_file_path) {
+    out = PeFingerprint{};
+    if (!pe.valid || !pe.base) return false;
+
+    uint32_t lfanew = 0u;
+    uint32_t sec_end = 0u;
+    uint32_t exp_rva = 0u;
+    uint32_t exp_sz = 0u;
+    if (!SafeReadPeLayoutPod(pe.base, lfanew, sec_end, exp_rva, exp_sz)) {
+        return false;
+    }
+    (void)exp_rva;
+    (void)exp_sz;
+
+    std::vector<uint8_t> hdr_buf(sec_end);
+    if (!SafeCopyBytesPod(pe.base, hdr_buf.data(), sec_end)) {
+        return false;
+    }
+
+    // Normalize ImageBase and CheckSum to 0 so header_sha256 is immune to ASLR / signing.
+    const size_t img_base_off = static_cast<size_t>(lfanew) +
+                                offsetof(IMAGE_NT_HEADERS64, OptionalHeader) +
+                                offsetof(IMAGE_OPTIONAL_HEADER64, ImageBase);
+    const size_t checksum_off = static_cast<size_t>(lfanew) +
+                                offsetof(IMAGE_NT_HEADERS64, OptionalHeader) +
+                                offsetof(IMAGE_OPTIONAL_HEADER64, CheckSum);
+    if (img_base_off + 8u <= hdr_buf.size()) {
+        std::memset(hdr_buf.data() + img_base_off, 0, 8u);
+    }
+    if (checksum_off + 4u <= hdr_buf.size()) {
+        std::memset(hdr_buf.data() + checksum_off, 0, 4u);
+    }
+
+    Sha256Hasher hasher;
+    hasher.Update(hdr_buf.data(), hdr_buf.size());
+
+    // Hash .pdata (pure RVAs, ASLR-invariant & immune to /BREPRO fixed timestamps).
+    const uint32_t pdata_span = pe.pdata.ptr ? pe.pdata.SpanSize() : 0u;
+    hasher.Update(&pdata_span, sizeof(pdata_span));
+    if (pdata_span > 0u) {
+        std::array<uint8_t, 16384> chunk{};
+        const uintptr_t pdata_addr = reinterpret_cast<uintptr_t>(pe.pdata.ptr);
+        uint32_t done = 0u;
+        while (done < pdata_span) {
+            const uint32_t rem = pdata_span - done;
+            const size_t take = (rem < chunk.size()) ? static_cast<size_t>(rem) : chunk.size();
+            if (!SafeCopyBytesPod(pdata_addr + done, chunk.data(), take)) {
+                return false;
+            }
+            hasher.Update(chunk.data(), take);
+            done += static_cast<uint32_t>(take);
+        }
+    }
+
+    out.time_date_stamp = pe.timestamp;
+    out.size_of_image = pe.size_of_image;
+    out.checksum = pe.checksum;
+    out.header_sha256 = hasher.Final();
+
+    if (compute_file_sha256) {
+        if (optional_file_path && optional_file_path[0]) {
+            out.has_file_sha256 = ComputeFileSha256(optional_file_path, out.pe_sha256);
+        } else {
+            std::vector<wchar_t> mod_path(4096u, L'\0');
+            const DWORD n = GetModuleFileNameW(reinterpret_cast<HMODULE>(pe.base),
+                                               mod_path.data(),
+                                               static_cast<DWORD>(mod_path.size()));
+            if (n > 0u && n < mod_path.size()) {
+                out.has_file_sha256 = ComputeFileSha256(mod_path.data(), out.pe_sha256);
+            }
+        }
+    }
+    return true;
+}
+
+// ============================================================================
+// 3. EnumerateAllChunks (O(log N) via PeView::pdata_chain_index)
+// ============================================================================
+
+bool EnumerateAllChunks(const PeView& pe,
+                        uint32_t primary_fn_begin,
+                        std::vector<FnChunk>& out_chunks) {
+    out_chunks.clear();
+    if (!pe.valid || primary_fn_begin == 0u || pe.pdata_fns.empty()) return false;
+
+    uint32_t resolved_primary = 0u;
+    uint32_t tmp_cb = 0u;
+    uint32_t tmp_ce = 0u;
+    if (!pe.LookupPrimaryFunction(primary_fn_begin, resolved_primary, tmp_cb, tmp_ce)) {
+        return false;
+    }
+
+    uint32_t p_beg = 0u;
+    uint32_t p_end = 0u;
+    if (pe.LookupFunction(resolved_primary, p_beg, p_end)) {
+        out_chunks.push_back(FnChunk{p_beg, p_end, true});
+    } else {
+        out_chunks.push_back(FnChunk{tmp_cb, tmp_ce, true});
+        p_beg = tmp_cb;
+        p_end = tmp_ce;
+    }
+
+    const auto lo = std::lower_bound(
+        pe.pdata_chain_index.begin(), pe.pdata_chain_index.end(), resolved_primary,
+        [](const std::pair<uint32_t, uint32_t>& elem, uint32_t key) {
+            return elem.first < key;
+        });
+
+    for (auto it = lo; it != pe.pdata_chain_index.end() && it->first == resolved_primary; ++it) {
+        const uint32_t idx = it->second;
+        if (idx >= pe.pdata_fns.size()) continue;
+        const auto& rf = pe.pdata_fns[idx];
+        if (rf.begin_rva == p_beg && rf.end_rva == p_end) continue;
+        out_chunks.push_back(FnChunk{rf.begin_rva, rf.end_rva, false});
+    }
+    return !out_chunks.empty();
+}
+
+// ============================================================================
+// 4. ResolveIatThunkCallers (FF 15 / 48 FF 15 / FF 25 / 48 FF 25 thunks)
+// ============================================================================
+
+bool ResolveIatThunkCallers(const PeView& pe,
+                            const char* dll_name_ci,
+                            const char* func_name,
+                            std::vector<IatCallerHit>& out_callers,
+                            bool dedup_by_fn) {
+    out_callers.clear();
+    if (!pe.valid || !dll_name_ci || !func_name) return false;
+
+    const uint32_t iat_slot_rva = pe.ResolveIatSlot(dll_name_ci, func_name);
+    if (iat_slot_rva == 0u) return false;
+
+    std::vector<std::vector<RipXrefHit>> slot_hits;
+    BatchFindRipXrefs(pe, &iat_slot_rva, 1u, slot_hits);
+    if (slot_hits.empty() || slot_hits[0].empty()) return false;
+
+    auto resolve_primary = [&pe](uint32_t rva, uint32_t fallback_fn) -> uint32_t {
+        uint32_t prim = 0u, cb = 0u, ce = 0u;
+        if (pe.LookupPrimaryFunction(rva, prim, cb, ce)) return prim;
+        if (fallback_fn != 0u && pe.LookupPrimaryFunction(fallback_fn, prim, cb, ce)) return prim;
+        return fallback_fn;
+    };
+
+    std::vector<IatCallerHit> raw_callers;
+    std::vector<uint32_t> thunk_rvas;
+
+    for (const auto& h : slot_hits[0]) {
+        const uint8_t* p = pe.RvaToPtr(h.insn_rva, 6u);
+        if (!p) continue;
+
+        const bool is_ff15 = (p[0] == 0xFFu && p[1] == 0x15u);
+        const bool is_48ff15 = (p[0] == 0x48u && p[1] == 0xFFu && p[2] == 0x15u &&
+                                pe.RvaToPtr(h.insn_rva, 7u) != nullptr);
+        const bool is_ff25 = (p[0] == 0xFFu && p[1] == 0x25u);
+        const bool is_48ff25 = (p[0] == 0x48u && p[1] == 0xFFu && p[2] == 0x25u &&
+                                pe.RvaToPtr(h.insn_rva, 7u) != nullptr);
+
+        if (is_ff15 || is_48ff15) {
+            uint32_t call_rva = h.insn_rva;
+            if (is_ff15 && h.fn_begin == 0u && call_rva > 0u && pe.IsExecRva(call_rva - 1u, 1u)) {
+                const uint8_t* prev = pe.RvaToPtr(call_rva - 1u, 1u);
+                if (prev && *prev == 0x48u) {
+                    call_rva -= 1u;
+                }
+            }
+            const uint32_t prim = resolve_primary(call_rva, h.fn_begin);
+            raw_callers.push_back(IatCallerHit{call_rva, prim, 0u, iat_slot_rva});
+        } else if (is_ff25 || is_48ff25) {
+            uint32_t jmp_rva = h.insn_rva;
+            if (is_ff25 && jmp_rva > 0u && pe.IsExecRva(jmp_rva - 1u, 1u)) {
+                const uint8_t* prev = pe.RvaToPtr(jmp_rva - 1u, 1u);
+                if (prev && *prev == 0x48u && (h.fn_begin == 0u || jmp_rva - 1u >= h.fn_begin)) {
+                    const bool prev_is_6b =
+                        (jmp_rva >= 6u && pe.IsExecRva(jmp_rva - 6u, 2u) &&
+                         pe.RvaToPtr(jmp_rva - 6u, 2u) != nullptr &&
+                         pe.RvaToPtr(jmp_rva - 6u, 2u)[0] == 0xFFu &&
+                         (pe.RvaToPtr(jmp_rva - 6u, 2u)[1] == 0x25u ||
+                          pe.RvaToPtr(jmp_rva - 6u, 2u)[1] == 0x15u));
+                    if (!prev_is_6b) {
+                        jmp_rva -= 1u;
+                    }
+                }
+            }
+
+            // Detect leading Intel CET ENDBR64 (F3 0F 1E FA) / ENDBR32 (F3 0F 1E FB) before the thunk JMP.
+            bool has_leading_endbr = false;
+            if (jmp_rva >= 4u && pe.IsExecRva(jmp_rva - 4u, 4u)) {
+                const uint8_t* pre4 = pe.RvaToPtr(jmp_rva - 4u, 4u);
+                if (pre4 && sig_x64::ResolveCetSafePatchOffset(pre4, 4u) == 4u) {
+                    has_leading_endbr = true;
+                }
+            }
+
+            uint32_t cb = 0u, ce = 0u;
+            const bool in_pdata = pe.LookupFunction(jmp_rva, cb, ce);
+            const bool is_cet_or_plain_thunk =
+                (!in_pdata) ||
+                ((ce - cb) <= 16u &&
+                 (jmp_rva == cb || (has_leading_endbr && jmp_rva - 4u == cb)));
+
+            if (is_cet_or_plain_thunk) {
+                const uint32_t entry_rva = in_pdata
+                                               ? cb
+                                               : (has_leading_endbr ? (jmp_rva - 4u) : jmp_rva);
+                thunk_rvas.push_back(entry_rva);
+                if (entry_rva != jmp_rva) {
+                    thunk_rvas.push_back(jmp_rva);
+                }
+            } else {
+                // Mid-function tail-call jmp qword ptr [__imp_...]
+                const uint32_t prim = resolve_primary(jmp_rva, h.fn_begin);
+                raw_callers.push_back(IatCallerHit{jmp_rva, prim, 0u, iat_slot_rva});
+            }
+        }
+    }
+
+    if (!thunk_rvas.empty()) {
+        std::sort(thunk_rvas.begin(), thunk_rvas.end());
+        thunk_rvas.erase(std::unique(thunk_rvas.begin(), thunk_rvas.end()), thunk_rvas.end());
+
+        std::vector<std::vector<RipXrefHit>> thunk_hits;
+        BatchFindRipXrefs(pe, thunk_rvas.data(), thunk_rvas.size(), thunk_hits);
+        for (size_t ti = 0; ti < thunk_rvas.size() && ti < thunk_hits.size(); ++ti) {
+            const uint32_t trva = thunk_rvas[ti];
+            for (const auto& ch : thunk_hits[ti]) {
+                if (ch.opcode != 0xE8u && ch.opcode != 0xE9u) continue;
+                const uint32_t prim = resolve_primary(ch.insn_rva, ch.fn_begin);
+                raw_callers.push_back(IatCallerHit{ch.insn_rva, prim, trva, iat_slot_rva});
+            }
+        }
+    }
+
+    if (raw_callers.empty()) return false;
+
+    // Sort deterministically and deduplicate by primary fn_begin (when dedup_by_fn=true)
+    // or by (fn_begin, insn_rva) (when dedup_by_fn=false, preserving multi-callsites).
+    std::sort(raw_callers.begin(), raw_callers.end(),
+              [](const IatCallerHit& a, const IatCallerHit& b) {
+                  if (a.fn_begin != b.fn_begin) return a.fn_begin < b.fn_begin;
+                  return a.insn_rva < b.insn_rva;
+              });
+
+    out_callers.reserve(raw_callers.size());
+    for (const auto& c : raw_callers) {
+        if (!out_callers.empty()) {
+            const auto& last = out_callers.back();
+            if (dedup_by_fn) {
+                if (c.fn_begin != 0u && last.fn_begin == c.fn_begin) continue;
+                if (c.fn_begin == 0u && last.fn_begin == 0u && last.insn_rva == c.insn_rva) continue;
+            } else {
+                if (last.fn_begin == c.fn_begin && last.insn_rva == c.insn_rva) continue;
+            }
+        }
+        out_callers.push_back(c);
+    }
+    return !out_callers.empty();
+}
+
+// ============================================================================
+// 5. ResolveExportPrefix (C exact match or MSVC ?base_name@@ prefix)
+// ============================================================================
+
+bool ResolveExportPrefix(const PeView& pe,
+                         const char* base_name,
+                         uint32_t& out_rva) {
+    out_rva = 0u;
+    if (!pe.valid || !pe.base || !base_name || !base_name[0]) return false;
+
+    uint32_t lfanew = 0u;
+    uint32_t sec_end = 0u;
+    uint32_t exp_rva = 0u;
+    uint32_t exp_sz = 0u;
+    if (!SafeReadPeLayoutPod(pe.base, lfanew, sec_end, exp_rva, exp_sz)) {
+        return false;
+    }
+    (void)lfanew;
+    (void)sec_end;
+    if (exp_rva == 0u || exp_sz < sizeof(IMAGE_EXPORT_DIRECTORY)) return false;
+
+    const auto* exp_dir = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(
+        pe.RvaToPtr(exp_rva, sizeof(IMAGE_EXPORT_DIRECTORY)));
+    if (!exp_dir) return false;
+
+    const uint32_t num_names = exp_dir->NumberOfNames;
+    const uint32_t num_funcs = exp_dir->NumberOfFunctions;
+    if (num_names == 0u || num_funcs == 0u || num_names > 1000000u || num_funcs > 1000000u) {
+        return false;
+    }
+
+    const auto* name_rvas = reinterpret_cast<const uint32_t*>(
+        pe.RvaToPtr(exp_dir->AddressOfNames, static_cast<size_t>(num_names) * 4u));
+    const auto* ordinals = reinterpret_cast<const uint16_t*>(
+        pe.RvaToPtr(exp_dir->AddressOfNameOrdinals, static_cast<size_t>(num_names) * 2u));
+    const auto* func_rvas = reinterpret_cast<const uint32_t*>(
+        pe.RvaToPtr(exp_dir->AddressOfFunctions, static_cast<size_t>(num_funcs) * 4u));
+    if (!name_rvas || !ordinals || !func_rvas) return false;
+
+    const size_t base_len = std::strlen(base_name);
+    const uint64_t exp_end = static_cast<uint64_t>(exp_rva) + exp_sz;
+    uint32_t mangled_hit = 0u;
+    uint32_t mangled_count = 0u;
+
+    for (uint32_t i = 0u; i < num_names; ++i) {
+        const uint32_t nrva = name_rvas[i];
+        const char* nm = reinterpret_cast<const char*>(pe.RvaToPtr(nrva, 1u));
+        if (!nm) continue;
+
+        const size_t avail = static_cast<size_t>(pe.size_of_image - nrva);
+        size_t nlen = 0u;
+        const size_t cap = (avail < 4096u) ? avail : 4096u;
+        while (nlen < cap && nm[nlen] != '\0') ++nlen;
+        if (nlen == cap) continue;
+
+        const bool exact_c = (nlen == base_len && std::memcmp(nm, base_name, base_len) == 0);
+        const bool msvc_mangled = (!exact_c &&
+                                   nlen >= base_len + 3u &&
+                                   nm[0] == '?' &&
+                                   std::memcmp(nm + 1u, base_name, base_len) == 0 &&
+                                   nm[1u + base_len] == '@' &&
+                                   nm[2u + base_len] == '@');
+        if (!exact_c && !msvc_mangled) continue;
+
+        const uint16_t ord = ordinals[i];
+        if (ord >= num_funcs) continue;
+        const uint32_t fn_rva = func_rvas[ord];
+        if (fn_rva == 0u || fn_rva >= pe.size_of_image) continue;
+        // Skip forwarder exports whose RVA points inside the export directory.
+        if (fn_rva >= exp_rva && static_cast<uint64_t>(fn_rva) < exp_end) continue;
+
+        if (exact_c) {
+            out_rva = fn_rva;
+            return true;
+        }
+        if (mangled_count == 0u) {
+            mangled_hit = fn_rva;
+        }
+        ++mangled_count;
+    }
+
+    if (mangled_count == 1u && mangled_hit != 0u) {
+        out_rva = mangled_hit;
+        return true;
+    }
+    return false;
+}
+
+// ============================================================================
+// 6. BatchFindImm32InText (64KB Bloom + open addressing + DecodeInsn verify)
+// ============================================================================
+
+void BatchFindImm32InText(const PeView& pe,
+                          const uint32_t* imms,
+                          size_t count,
+                          std::vector<std::vector<Imm32Hit>>& out_hits,
+                          size_t max_hits_per_imm) {
+    out_hits.clear();
+    out_hits.resize(count);
+    if (!pe.valid || !imms || count == 0u || max_hits_per_imm == 0u) {
+        return;
+    }
+
+    std::vector<const PeSection*> exec_secs;
+    auto add_exec_sec = [&](const PeSection& s) {
+        if (!s.ptr || s.SpanSize() < 5u) return;
+        for (const PeSection* existing : exec_secs) {
+            if (existing->va == s.va) return;
+        }
+        exec_secs.push_back(&s);
+    };
+    add_exec_sec(pe.text);
+    for (const auto& s : pe.all_sections) {
+        if ((s.characteristics & IMAGE_SCN_MEM_EXECUTE) != 0u) {
+            add_exec_sec(s);
+        }
+    }
+    if (exec_secs.empty()) return;
+
+    static constexpr uint32_t kNil = 0xFFFFFFFFu;
+    struct ImmSlot {
+        uint32_t key  = 0u;
+        uint32_t head = kNil;
+    };
+
+    size_t cap = 64u;
+    const size_t min_cap = count * 4u;
+    while (cap < min_cap) cap <<= 1;
+    const size_t tbl_mask = cap - 1u;
+
+    std::vector<ImmSlot> tbl(cap);
+    std::vector<uint32_t> dup_next(count, kNil);
+    std::vector<uint64_t> bloom(8192u, 0ULL); // 64 KB (524,288-bit) 2-hash Bloom
+
+    for (uint32_t i = 0u; i < static_cast<uint32_t>(count); ++i) {
+        const uint32_t v = imms[i];
+        const uint32_t h = HashU32Mix(v);
+        const uint32_t b1 = h & 0x7FFFFu;
+        const uint32_t b2 = ((h * 0x9E3779B1u) >> 13) & 0x7FFFFu;
+        bloom[b1 >> 6] |= (1ULL << (b1 & 63u));
+        bloom[b2 >> 6] |= (1ULL << (b2 & 63u));
+
+        size_t slot = static_cast<size_t>(h) & tbl_mask;
+        while (tbl[slot].head != kNil && tbl[slot].key != v) {
+            slot = (slot + 1u) & tbl_mask;
+        }
+        if (tbl[slot].head == kNil) {
+            tbl[slot].key = v;
+            tbl[slot].head = i;
+        } else {
+            dup_next[i] = tbl[slot].head;
+            tbl[slot].head = i;
+        }
+    }
+
+    const uint64_t* const bloom_ptr = bloom.data();
+    const ImmSlot* const tbl_ptr = tbl.data();
+    auto lookup_imm = [bloom_ptr, tbl_ptr, tbl_mask](uint32_t v) noexcept -> uint32_t {
+        const uint32_t h = HashU32Mix(v);
+        const uint32_t b1 = h & 0x7FFFFu;
+        if ((bloom_ptr[b1 >> 6] & (1ULL << (b1 & 63u))) == 0ULL) return kNil;
+        const uint32_t b2 = ((h * 0x9E3779B1u) >> 13) & 0x7FFFFu;
+        if ((bloom_ptr[b2 >> 6] & (1ULL << (b2 & 63u))) == 0ULL) return kNil;
+        size_t slot = static_cast<size_t>(h) & tbl_mask;
+        while (tbl_ptr[slot].head != kNil) {
+            if (tbl_ptr[slot].key == v) return tbl_ptr[slot].head;
+            slot = (slot + 1u) & tbl_mask;
+        }
+        return kNil;
+    };
+
+    for (const PeSection* sec : exec_secs) {
+        const uint8_t* const t_ptr = sec->ptr;
+        const uint32_t t_va = sec->va;
+        const uint32_t t_len = sec->SpanSize();
+        const uint32_t scan_limit = t_len - 3u; // pos + 4 <= t_len -> pos <= t_len - 4
+
+        auto verify_imm32 = [&](uint32_t pos, uint32_t expected_imm, Imm32Hit& out) noexcept -> bool {
+            const uint32_t pos_rva = t_va + pos;
+            uint32_t primary_beg = 0u, fn_beg = 0u, fn_end = 0u;
+            const bool in_fn = pe.LookupPrimaryFunction(pos_rva, primary_beg, fn_beg, fn_end);
+            const uint32_t limit_end = (in_fn && fn_end >= t_va && (fn_end - t_va) <= t_len)
+                                           ? (fn_end - t_va)
+                                           : t_len;
+
+            auto matches_imm_insn = [&](uint32_t insn_off, const sig_x64::InsnInfo& ins) noexcept -> bool {
+                if (ins.len == 0u || ins.imm_size != 4u) return false;
+                if (ins.is_direct_call_rel32 || ins.is_direct_jmp_rel32 || ins.is_jcc_rel32) return false;
+                if (insn_off + ins.imm_off != pos) return false;
+                uint32_t got = 0u;
+                std::memcpy(&got, t_ptr + insn_off + ins.imm_off, 4u);
+                if (got != expected_imm) return false;
+                out.insn_rva = t_va + insn_off;
+                out.fn_begin = in_fn ? primary_beg : 0u;
+                out.imm32 = expected_imm;
+                out.opcode = t_ptr[insn_off + ins.opcode_off];
+                return true;
+            };
+
+            if (in_fn && fn_beg >= t_va && pos_rva >= fn_beg && (pos_rva - fn_beg) <= 131072u) {
+                uint32_t cur = fn_beg - t_va;
+                bool synced = true;
+                while (cur < pos) {
+                    const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(t_ptr + cur, limit_end - cur);
+                    if (ins.len == 0u) {
+                        synced = false;
+                        break;
+                    }
+                    if (cur + ins.len > pos) {
+                        return matches_imm_insn(cur, ins);
+                    }
+                    cur += ins.len;
+                }
+                if (synced) return false;
+            }
+
+            const uint32_t win_floor = (in_fn && fn_beg >= t_va) ? (fn_beg - t_va) : 0u;
+            const uint32_t win_start = (pos > win_floor + 64u) ? (pos - 64u) : win_floor;
+            uint32_t cur = win_start;
+            while (cur < pos) {
+                const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(t_ptr + cur, limit_end - cur);
+                if (ins.len == 0u) {
+                    ++cur;
+                    continue;
+                }
+                if (cur + ins.len > pos) {
+                    if (matches_imm_insn(cur, ins)) return true;
+                    break;
+                }
+                cur += ins.len;
+            }
+
+            const uint32_t max_back = ((pos - win_floor) < 11u) ? (pos - win_floor) : 11u;
+            for (uint32_t back = 1u; back <= max_back; ++back) {
+                const uint32_t cand_off = pos - back;
+                const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(t_ptr + cand_off, limit_end - cand_off);
+                if (matches_imm_insn(cand_off, ins)) return true;
+            }
+            return false;
+        };
+
+        static constexpr uint32_t kChunkSize = 4u * 1024u * 1024u;
+        const size_t num_chunks = (static_cast<size_t>(scan_limit) + kChunkSize - 1u) / kChunkSize;
+        const unsigned num_threads = (num_chunks > 1u) ? CalcWorkerCountResil(pe, num_chunks) : 1u;
+
+        std::vector<std::vector<std::pair<uint32_t, Imm32Hit>>> chunk_hits(num_chunks);
+        std::atomic<size_t> next_chunk{0u};
+
+        auto worker_fn = [&]() {
+            std::vector<size_t> local_counts(count, 0u);
+            for (;;) {
+                const size_t c = next_chunk.fetch_add(1u, std::memory_order_relaxed);
+                if (c >= num_chunks) break;
+
+                std::fill(local_counts.begin(), local_counts.end(), 0u);
+                const uint32_t chunk_beg = (c == 0u) ? 1u : static_cast<uint32_t>(c * kChunkSize);
+                const uint32_t chunk_end = (static_cast<uint64_t>(c) * kChunkSize + kChunkSize < scan_limit)
+                                               ? static_cast<uint32_t>(c * kChunkSize + kChunkSize)
+                                               : scan_limit;
+                auto& local_out = chunk_hits[c];
+
+                for (uint32_t pos = chunk_beg; pos < chunk_end; ++pos) {
+                    uint32_t val = 0u;
+                    std::memcpy(&val, t_ptr + pos, 4u);
+                    const uint32_t head = lookup_imm(val);
+                    if (head == kNil) continue;
+                    if (local_counts[head] >= max_hits_per_imm) continue;
+
+                    Imm32Hit hit{};
+                    if (verify_imm32(pos, val, hit)) {
+                        local_out.emplace_back(head, hit);
+                        ++local_counts[head];
+                    }
+                }
+            }
+        };
+
+        if (num_threads <= 1u) {
+            worker_fn();
+        } else {
+            std::vector<std::thread> workers;
+            try {
+                workers.reserve(num_threads - 1u);
+                for (unsigned t = 1u; t < num_threads; ++t) {
+                    workers.emplace_back(worker_fn);
+                }
+            } catch (...) {
+                // Fall back to executing remaining chunks on the current thread.
+            }
+            worker_fn();
+            for (auto& w : workers) {
+                if (w.joinable()) w.join();
+            }
+        }
+
+        for (size_t c = 0; c < num_chunks; ++c) {
+            for (const auto& kv : chunk_hits[c]) {
+                for (uint32_t idx = kv.first; idx != kNil; idx = dup_next[idx]) {
+                    if (out_hits[idx].size() < max_hits_per_imm) {
+                        out_hits[idx].push_back(kv.second);
+                    }
+                }
+            }
+        }
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+        auto& vec = out_hits[i];
+        if (vec.size() <= 1u) continue;
+        std::sort(vec.begin(), vec.end(), [](const Imm32Hit& a, const Imm32Hit& b) {
+            return a.insn_rva < b.insn_rva;
+        });
+        vec.erase(std::unique(vec.begin(), vec.end(),
+                              [](const Imm32Hit& a, const Imm32Hit& b) {
+                                  return a.insn_rva == b.insn_rva && a.imm32 == b.imm32;
+                              }),
+                  vec.end());
+    }
+}
+
+// ============================================================================
+// 7. ResolveVtableSibling & BatchResolveVtableSiblings (/GR- RTTI-less vtables)
+// ============================================================================
+
+bool ResolveVtableSibling(const PeView& pe,
+                          uint32_t anchor_fn_rva,
+                          uint32_t ref_wrapper_fn_rva,
+                          int32_t  rel_slot,
+                          uint32_t& out_target_rva,
+                          uint32_t* out_vtbl_slot_rva) {
+    out_target_rva = 0u;
+    if (out_vtbl_slot_rva) *out_vtbl_slot_rva = 0u;
+
+    if (!pe.valid || anchor_fn_rva == 0u || !pe.IsExecRva(anchor_fn_rva)) return false;
+    if (ref_wrapper_fn_rva != 0u && !pe.IsExecRva(ref_wrapper_fn_rva)) return false;
+    if (rel_slot < -512 || rel_slot > 512) return false;
+
+    const uint64_t anchor_va = pe.ptr_base + anchor_fn_rva;
+    std::vector<std::vector<uint32_t>> hits;
+    ReversePtrScanner::BatchFindQwords(pe, pe.rdata, &anchor_va, 1u, hits, 4096u);
+    if (hits.empty() || hits[0].empty()) return false;
+
+    return ResolveVtableSiblingFromHits(pe, anchor_fn_rva, ref_wrapper_fn_rva, rel_slot,
+                                        hits[0], out_target_rva, out_vtbl_slot_rva);
+}
+
+void BatchResolveVtableSiblings(const PeView& pe,
+                                const VtableSiblingQuery* queries,
+                                size_t query_count,
+                                std::vector<VtableSiblingResult>& out_results) {
+    out_results.clear();
+    out_results.resize(query_count);
+    if (!pe.valid || !queries || query_count == 0u) return;
+
+    std::vector<uint64_t> needles(query_count, 0ULL);
+    bool any_valid = false;
+    for (size_t i = 0; i < query_count; ++i) {
+        const auto& q = queries[i];
+        if (q.anchor_fn_rva == 0u || !pe.IsExecRva(q.anchor_fn_rva)) continue;
+        if (q.ref_wrapper_fn_rva != 0u && !pe.IsExecRva(q.ref_wrapper_fn_rva)) continue;
+        if (q.rel_slot < -512 || q.rel_slot > 512) continue;
+        needles[i] = pe.ptr_base + q.anchor_fn_rva;
+        any_valid = true;
+    }
+    if (!any_valid) return;
+
+    std::vector<std::vector<uint32_t>> all_hits;
+    ReversePtrScanner::BatchFindQwords(pe, pe.rdata, needles.data(), query_count, all_hits, 4096u);
+    if (all_hits.size() != query_count) return;
+
+    for (size_t i = 0; i < query_count; ++i) {
+        if (needles[i] == 0ULL || all_hits[i].empty()) continue;
+        uint32_t target_rva = 0u;
+        uint32_t slot_rva = 0u;
+        if (ResolveVtableSiblingFromHits(pe, queries[i].anchor_fn_rva,
+                                         queries[i].ref_wrapper_fn_rva,
+                                         queries[i].rel_slot,
+                                         all_hits[i], target_rva, &slot_rva)) {
+            out_results[i].found = true;
+            out_results[i].target_rva = target_rva;
+            out_results[i].vtbl_slot_rva = slot_rva;
+        }
+    }
+}
+
+// ============================================================================
+// 7b. VerifySafeProloguePatchEx (CET ENDBR64 + E8 tear + cold-chunk branches)
+// ============================================================================
+
+PatchSafetyStatus VerifySafeProloguePatchEx(const PeView& pe,
+                                            uint32_t primary_fn_rva,
+                                            size_t min_bytes,
+                                            bool relocatable,
+                                            bool live_mt_patch,
+                                            size_t& out_patch_offset,
+                                            size_t& out_patch_len,
+                                            bool* out_has_endbr64) {
+    out_patch_offset = 0u;
+    out_patch_len = 0u;
+    if (out_has_endbr64) *out_has_endbr64 = false;
+
+    if (!pe.valid || primary_fn_rva == 0u || min_bytes == 0u || !pe.IsExecRva(primary_fn_rva)) {
+        return PatchSafetyStatus::InvalidRva;
+    }
+
+    std::vector<FnChunk> chunks;
+    if (!EnumerateAllChunks(pe, primary_fn_rva, chunks) || chunks.empty()) {
+        return PatchSafetyStatus::InvalidRva;
+    }
+    if (!chunks[0].is_primary || chunks[0].begin_rva != primary_fn_rva ||
+        chunks[0].end_rva <= chunks[0].begin_rva) {
+        return PatchSafetyStatus::InvalidRva;
+    }
+
+    const size_t fn_size = static_cast<size_t>(chunks[0].end_rva - chunks[0].begin_rva);
+    const uint8_t* fn_bytes = pe.RvaToPtr(primary_fn_rva, fn_size);
+    if (!fn_bytes) {
+        return PatchSafetyStatus::InvalidRva;
+    }
+
+    // (a) Shift past leading Intel CET ENDBR64/ENDBR32 if present.
+    const size_t patch_offset = sig_x64::ResolveCetSafePatchOffset(fn_bytes, fn_size);
+    if (out_has_endbr64) {
+        *out_has_endbr64 = (patch_offset == 4u);
+    }
+    if (fn_size < patch_offset + min_bytes) {
+        return PatchSafetyStatus::TooShort;
+    }
+
+    const size_t max_patch = relocatable ? 28u : 24u;
+    size_t cur = 0u;
+    while (cur < min_bytes) {
+        if (patch_offset + cur >= fn_size) {
+            return PatchSafetyStatus::TooShort;
+        }
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(
+            fn_bytes + patch_offset + cur, fn_size - (patch_offset + cur));
+        if (ins.len == 0u) {
+            return PatchSafetyStatus::DecodeFailed;
+        }
+        if (patch_offset + cur + ins.len > fn_size) {
+            return PatchSafetyStatus::TooShort;
+        }
+        if (!relocatable) {
+            if (ins.has_rip_rel || ins.is_branch_or_call) {
+                return PatchSafetyStatus::NonRelocatable;
+            }
+        } else {
+            if (ins.is_branch_or_call && !ins.is_direct_call_rel32 && !ins.is_direct_jmp_rel32) {
+                return PatchSafetyStatus::NonRelocatable;
+            }
+        }
+        cur += ins.len;
+        if (cur > max_patch) {
+            return PatchSafetyStatus::NonRelocatable;
+        }
+    }
+
+    const size_t patch_len = cur;
+    if (patch_len == 0u || patch_offset + patch_len > fn_size) {
+        return PatchSafetyStatus::TooShort;
+    }
+
+    const int64_t patch_beg_rva = static_cast<int64_t>(primary_fn_rva) + static_cast<int64_t>(patch_offset);
+    const int64_t patch_end_rva = patch_beg_rva + static_cast<int64_t>(patch_len);
+
+    // (b) Check E8 return-address tearing and self-targeting RIP/rel32 inside [patch_offset, patch_offset + patch_len).
+    size_t off = patch_offset;
+    while (off < patch_offset + patch_len) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(
+            fn_bytes + off, (patch_offset + patch_len) - off);
+        if (ins.len == 0u || off + ins.len > patch_offset + patch_len) {
+            return PatchSafetyStatus::DecodeFailed;
+        }
+        if (ins.is_direct_call_rel32) {
+            if (off == patch_offset && patch_len > 5u) {
+                return PatchSafetyStatus::Offset0CallRel32;
+            }
+            if (live_mt_patch && (off + ins.len < patch_offset + patch_len)) {
+                return PatchSafetyStatus::MidPrologueCallTear;
+            }
+        }
+        if (ins.has_rip_rel && ins.disp_size == 4u) {
+            const int64_t tgt = static_cast<int64_t>(primary_fn_rva) +
+                                static_cast<int64_t>(off) + ins.len + ins.disp32;
+            if (tgt >= patch_beg_rva && tgt < patch_end_rva) {
+                return PatchSafetyStatus::SelfTargetInPrologue;
+            }
+        }
+        if (ins.is_direct_call_rel32 || ins.is_direct_jmp_rel32 || ins.is_jcc_rel32) {
+            const int64_t tgt = static_cast<int64_t>(primary_fn_rva) +
+                                static_cast<int64_t>(off) + ins.len + ins.rel32;
+            if (tgt >= patch_beg_rva && tgt < patch_end_rva) {
+                return PatchSafetyStatus::SelfTargetInPrologue;
+            }
+        }
+        off += ins.len;
+    }
+
+    // (c) Verify primary chunk + ALL UNW_FLAG_CHAININFO cold chunks for inbound branches
+    //     landing strictly inside (fn_begin + patch_offset, fn_begin + patch_offset + patch_len).
+    for (const auto& ch : chunks) {
+        if (ch.end_rva <= ch.begin_rva) continue;
+        const size_t span = static_cast<size_t>(ch.end_rva - ch.begin_rva);
+        const uint8_t* code = pe.RvaToPtr(ch.begin_rva, span);
+        if (!code) {
+            return PatchSafetyStatus::InvalidRva;
+        }
+        size_t coff = 0u;
+        while (coff < span) {
+            const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(code + coff, span - coff);
+            if (ins.len == 0u) {
+                ++coff;
+                continue;
+            }
+            if (ins.is_rel8_branch && ins.imm_size == 1u && coff + ins.imm_off < span) {
+                const int8_t rel8 = static_cast<int8_t>(code[coff + ins.imm_off]);
+                const int64_t tgt = static_cast<int64_t>(ch.begin_rva) +
+                                    static_cast<int64_t>(coff) + ins.len + rel8;
+                if (tgt > patch_beg_rva && tgt < patch_end_rva) {
+                    return ch.is_primary ? PatchSafetyStatus::InboundBranchPrimary
+                                         : PatchSafetyStatus::InboundBranchColdChunk;
+                }
+            } else if (ins.is_direct_call_rel32 || ins.is_direct_jmp_rel32 || ins.is_jcc_rel32) {
+                const int64_t tgt = static_cast<int64_t>(ch.begin_rva) +
+                                    static_cast<int64_t>(coff) + ins.len + ins.rel32;
+                if (tgt > patch_beg_rva && tgt < patch_end_rva) {
+                    return ch.is_primary ? PatchSafetyStatus::InboundBranchPrimary
+                                         : PatchSafetyStatus::InboundBranchColdChunk;
+                }
+            }
+            coff += ins.len;
+        }
+    }
+
+    out_patch_offset = patch_offset;
+    out_patch_len = patch_len;
+    return PatchSafetyStatus::Ok;
+}
+
+// ============================================================================
+// 8. ComputeFnSpp64 (64-bit odd-prime product aggregated across hot+cold chunks)
+// ============================================================================
+
+uint64_t ComputeFnSpp64(const PeView& pe,
+                        uint32_t primary_fn_begin,
+                        uint32_t max_insns) {
+    if (!pe.valid || primary_fn_begin == 0u || max_insns == 0u) return 0ULL;
+
+    std::vector<FnChunk> chunks;
+    if (!EnumerateAllChunks(pe, primary_fn_begin, chunks)) return 0ULL;
+
+    uint64_t product = 1ULL;
+    uint32_t insn_count = 0u;
+
+    for (const auto& ch : chunks) {
+        if (insn_count >= max_insns) break;
+        if (ch.end_rva <= ch.begin_rva) continue;
+        const uint32_t span = ch.end_rva - ch.begin_rva;
+        const uint8_t* code = pe.RvaToPtr(ch.begin_rva, span);
+        if (!code) continue;
+
+        uint32_t off = 0u;
+        while (off < span && insn_count < max_insns) {
+            const DecodedX64Ex ex = DecodeEx(code + off, static_cast<size_t>(span - off));
+            if (ex.base.len == 0u) {
+                ++off;
+                continue;
+            }
+            const int cat = ClassifyInsnForSpp64(ex);
+            if (cat >= 0 && cat < 64) {
+                product *= kSppPrimes[cat];
+                ++insn_count;
+            }
+            off += ex.base.len;
+        }
+    }
+
+    return (insn_count > 0u) ? product : 0ULL;
+}
+
+// ============================================================================
+// 9. BoundedAffineSlicer (16 GPR + 32 stack slots + nested LEA + 2-level deref)
+// ============================================================================
+
+AffineSliceResult BoundedAffineSlicer::SliceAt(const PeView& pe, const AffineSliceQuery& q) {
+    AffineSliceResult res{};
+    if (!pe.valid || q.target_insn_rva == 0u || !pe.IsExecRva(q.target_insn_rva)) {
+        return res;
+    }
+
+    uint32_t primary_beg = 0u;
+    uint32_t chunk_beg = 0u;
+    uint32_t chunk_end = 0u;
+    if (!pe.LookupPrimaryFunction(q.target_insn_rva, primary_beg, chunk_beg, chunk_end)) {
+        return res;
+    }
+    // Fail closed if target_insn_rva is in a UNW_FLAG_CHAININFO cold chunk rather than
+    // the primary entry chunk (do not initialize root_arg_reg at a cold-chunk entry).
+    if (chunk_beg != primary_beg) {
+        return res;
+    }
+    if (q.fn_begin != 0u && q.fn_begin != primary_beg) {
+        uint32_t q_prim = 0u, q_cb = 0u, q_ce = 0u;
+        if (!pe.LookupPrimaryFunction(q.fn_begin, q_prim, q_cb, q_ce) || q_prim != primary_beg) {
+            return res;
+        }
+    }
+    if (chunk_end <= chunk_beg || q.target_insn_rva < chunk_beg || q.target_insn_rva >= chunk_end) {
+        return res;
+    }
+
+    const uint32_t span = chunk_end - chunk_beg;
+    const uint8_t* code = pe.RvaToPtr(chunk_beg, span);
+    if (!code) return res;
+
+    AffineState st{};
+    if (q.root_arg_reg < kNumGprs) {
+        st.gpr[q.root_arg_reg] = AffineVal{AffineBaseKind::ArgReg, q.root_arg_reg, 0u, {0, 0, 0}};
+    } else {
+        static constexpr uint8_t kWin64Args[4] = {1u, 2u, 8u, 9u};
+        for (uint8_t r : kWin64Args) {
+            st.gpr[r] = AffineVal{AffineBaseKind::ArgReg, r, 0u, {0, 0, 0}};
+        }
+    }
+
+    struct BranchSnap {
+        uint32_t    target_rva = 0u;
+        uint32_t    src_rva    = 0u;
+        bool        used       = false;
+        AffineState state{};
+    };
+    static constexpr size_t kMaxSnaps = 64u;
+    std::array<BranchSnap, kMaxSnaps> snaps{};
+    bool snap_overflow = false;
+
+    auto record_snap = [&](uint32_t target_rva, uint32_t src_rva, const AffineState& cur) noexcept {
+        if (target_rva <= chunk_beg || target_rva > q.target_insn_rva) return;
+        size_t free_idx = kMaxSnaps;
+        for (size_t i = 0; i < kMaxSnaps; ++i) {
+            if (snaps[i].used && snaps[i].target_rva == target_rva) {
+                MergeAffineState(snaps[i].state, cur);
+                if (src_rva > snaps[i].src_rva) snaps[i].src_rva = src_rva;
+                return;
+            }
+            if (!snaps[i].used && free_idx == kMaxSnaps) free_idx = i;
+        }
+        if (free_idx < kMaxSnaps) {
+            snaps[free_idx].used = true;
+            snaps[free_idx].target_rva = target_rva;
+            snaps[free_idx].src_rva = src_rva;
+            snaps[free_idx].state = cur;
+        } else {
+            snap_overflow = true;
+        }
+    };
+
+    uint32_t gpr_mod_rva[kNumGprs]{};
+    uint32_t stack_mod_rva = 0u;
+    uint32_t rsp_mod_rva = 0u;
+
+    auto clobber_backward_loop = [&](uint32_t loop_head_rva) noexcept {
+        for (size_t r = 0u; r < kNumGprs; ++r) {
+            if (gpr_mod_rva[r] >= loop_head_rva) {
+                st.gpr[r] = AffineVal{};
+                if (r == 5u) st.has_rbp_frame = false;
+            }
+        }
+        if (rsp_mod_rva >= loop_head_rva) {
+            st.rsp_valid = false;
+            st.InvalidateAllStack();
+        } else if (stack_mod_rva >= loop_head_rva) {
+            st.InvalidateAllStack();
+        }
+        for (size_t i = 0u; i < kMaxSnaps; ++i) {
+            if (!snaps[i].used || snaps[i].src_rva < loop_head_rva) continue;
+            for (size_t r = 0u; r < kNumGprs; ++r) {
+                if (gpr_mod_rva[r] >= loop_head_rva) {
+                    snaps[i].state.gpr[r] = AffineVal{};
+                    if (r == 5u) snaps[i].state.has_rbp_frame = false;
+                }
+            }
+            if (rsp_mod_rva >= loop_head_rva) {
+                snaps[i].state.rsp_valid = false;
+                snaps[i].state.InvalidateAllStack();
+            } else if (stack_mod_rva >= loop_head_rva) {
+                snaps[i].state.InvalidateAllStack();
+            }
+        }
+    };
+
+    uint32_t off = 0u;
+    size_t steps = 0u;
+    bool dead_fallthrough = false;
+    bool has_switch_state = false;
+    AffineState switch_entry_state{};
+    const uint32_t target_off = q.target_insn_rva - chunk_beg;
+
+    while (off < target_off && steps < kMaxStepInsns) {
+        const uint32_t cur_rva = chunk_beg + off;
+        for (size_t i = 0; i < kMaxSnaps; ++i) {
+            if (snaps[i].used && snaps[i].target_rva == cur_rva) {
+                if (dead_fallthrough) {
+                    st = snaps[i].state;
+                    dead_fallthrough = false;
+                } else {
+                    MergeAffineState(st, snaps[i].state);
+                }
+                snaps[i].used = false;
+                break;
+            }
+        }
+
+        const DecodedX64Ex ex = DecodeEx(code + off, static_cast<size_t>(span - off));
+        if (ex.base.len == 0u) return res;
+
+        const bool is_padding = (ex.base.is_endbr64 ||
+                                 (!ex.is_vex &&
+                                  ((ex.map == 0u && ((ex.op == 0x90u && !ex.rex_b) || ex.op == 0xCCu)) ||
+                                   (ex.map == 1u && ex.op == 0x1Fu))));
+        if (dead_fallthrough && !is_padding) {
+            if (has_switch_state) {
+                st = switch_entry_state;
+            } else {
+                st = AffineState{};
+            }
+            dead_fallthrough = false;
+        }
+
+        // Track forward intra-chunk branches up to target_insn_rva, and clobber on backward edges.
+        if (!dead_fallthrough) {
+            if (ex.base.is_rel8_branch && ex.base.imm_size == 1u) {
+                const int8_t rel8 = static_cast<int8_t>(code[off + ex.base.imm_off]);
+                const int64_t tgt = static_cast<int64_t>(cur_rva) + ex.base.len + rel8;
+                if (tgt > static_cast<int64_t>(cur_rva) && tgt <= static_cast<int64_t>(q.target_insn_rva)) {
+                    record_snap(static_cast<uint32_t>(tgt), cur_rva, st);
+                    if (snap_overflow) return res;
+                } else if (tgt >= static_cast<int64_t>(chunk_beg) && tgt <= static_cast<int64_t>(cur_rva)) {
+                    clobber_backward_loop(static_cast<uint32_t>(tgt));
+                }
+                if (!ex.is_vex && ex.map == 0u && ex.op == 0xEBu) {
+                    dead_fallthrough = true;
+                }
+            } else if (ex.base.is_jcc_rel32 || ex.base.is_direct_jmp_rel32) {
+                const int64_t tgt = static_cast<int64_t>(cur_rva) + ex.base.len + ex.base.rel32;
+                if (tgt > static_cast<int64_t>(cur_rva) && tgt <= static_cast<int64_t>(q.target_insn_rva)) {
+                    record_snap(static_cast<uint32_t>(tgt), cur_rva, st);
+                    if (snap_overflow) return res;
+                } else if (tgt >= static_cast<int64_t>(chunk_beg) && tgt <= static_cast<int64_t>(cur_rva)) {
+                    clobber_backward_loop(static_cast<uint32_t>(tgt));
+                }
+                if (ex.base.is_direct_jmp_rel32) {
+                    dead_fallthrough = true;
+                }
+            } else if (!ex.is_vex && ex.map == 0u && ex.op == 0xFFu &&
+                       (ex.modrm_reg == 4u || ex.modrm_reg == 5u)) {
+                // Indirect JMP (commonly a switch jump-table dispatch): preserve state for cases.
+                switch_entry_state = st;
+                has_switch_state = true;
+                dead_fallthrough = true;
+            } else if (!ex.is_vex && ex.map == 0u &&
+                       (ex.op == 0xC2u || ex.op == 0xC3u || ex.op == 0xCCu)) {
+                dead_fallthrough = true;
+            } else if (!ex.is_vex && ex.map == 1u && ex.op == 0x0Bu) {
+                dead_fallthrough = true;
+            } else {
+                AffineVal prev_gpr[kNumGprs];
+                for (size_t r = 0u; r < kNumGprs; ++r) prev_gpr[r] = st.gpr[r];
+                const int64_t prev_rsp = st.rsp_delta;
+                const bool prev_rsp_valid = st.rsp_valid;
+                const bool prev_rbp_frame = st.has_rbp_frame;
+                const int64_t prev_rbp = st.rbp_delta;
+
+                StepAffineInsn(ex, code + off, cur_rva, st);
+
+                for (size_t r = 0u; r < kNumGprs; ++r) {
+                    if (!AffineValEquals(prev_gpr[r], st.gpr[r])) {
+                        gpr_mod_rva[r] = cur_rva;
+                    }
+                }
+                if (st.rsp_delta != prev_rsp || st.rsp_valid != prev_rsp_valid) {
+                    rsp_mod_rva = cur_rva;
+                    stack_mod_rva = cur_rva;
+                } else if (st.has_rbp_frame != prev_rbp_frame || st.rbp_delta != prev_rbp) {
+                    gpr_mod_rva[5] = cur_rva;
+                }
+                if (ex.is_mem) {
+                    uint8_t acc_sz = 0u;
+                    bool is_write = false;
+                    ClassifyMemAccess(ex, acc_sz, is_write);
+                    if (is_write && !ex.base.has_rip_rel &&
+                        (ex.base.base_reg == 4u || ex.base.base_reg == 5u)) {
+                        stack_mod_rva = cur_rva;
+                    }
+                }
+            }
+        }
+
+        off += ex.base.len;
+        ++steps;
+    }
+
+    if (off != target_off) return res;
+
+    // Apply any branch snapshot landing right on target_insn_rva.
+    for (size_t i = 0; i < kMaxSnaps; ++i) {
+        if (snaps[i].used && snaps[i].target_rva == q.target_insn_rva) {
+            if (dead_fallthrough) {
+                st = snaps[i].state;
+                dead_fallthrough = false;
+            } else {
+                MergeAffineState(st, snaps[i].state);
+            }
+            snaps[i].used = false;
+            break;
+        }
+    }
+    if (dead_fallthrough) {
+        if (has_switch_state) {
+            st = switch_entry_state;
+        } else {
+            st = AffineState{};
+        }
+    }
+
+    const DecodedX64Ex target_ex = DecodeEx(code + target_off, static_cast<size_t>(span - target_off));
+    if (target_ex.base.len == 0u || !target_ex.is_mem) return res;
+    // Reject SIB indexed addressing and EVEX disp8*N compressed displacements (mod == 1).
+    if (target_ex.has_index) return res;
+    if (target_ex.base.is_evex && target_ex.mod == 1u) return res;
+
+    AffineVal base_val{};
+    int32_t disp = 0;
+    if (target_ex.base.has_rip_rel && target_ex.base.disp_size == 4u) {
+        const int64_t tgt = static_cast<int64_t>(q.target_insn_rva) + target_ex.base.len + target_ex.base.disp32;
+        if (tgt < 0 || tgt > 0x7FFFFFFFLL) return res;
+        base_val.kind = AffineBaseKind::Global;
+        base_val.root_reg = 0xFFu;
+        base_val.deref_lvl = 0u;
+        base_val.off[0] = static_cast<int32_t>(tgt);
+        disp = 0;
+    } else if (target_ex.base.base_reg < kNumGprs) {
+        base_val = st.gpr[target_ex.base.base_reg];
+        disp = target_ex.base.disp32;
+    } else {
+        return res;
+    }
+
+    if (base_val.kind == AffineBaseKind::Unknown) return res;
+    if (q.root_arg_reg < kNumGprs && base_val.root_reg != q.root_arg_reg) return res;
+    if (base_val.deref_lvl > 2u) return res;
+
+    res.deref_lvl = base_val.deref_lvl;
+    res.offsets[0] = base_val.off[0];
+    res.offsets[1] = base_val.off[1];
+    res.offsets[2] = base_val.off[2];
+
+    int32_t final_off = 0;
+    if (!CheckedAddS32(res.offsets[res.deref_lvl], disp, final_off)) return res;
+    res.offsets[res.deref_lvl] = final_off;
+
+    ClassifyMemAccess(target_ex, res.access_size, res.is_write);
+
+    // 4-fold invariant checks
+    uint8_t mask = 0u;
+    // Bit 0: deref level matches expected_derefs
+    if (res.deref_lvl == q.expected_derefs) {
+        mask |= 0x01u;
+    }
+    // Bit 1: offset range [min_offset, max_offset] & required_align
+    if (final_off >= 0) {
+        const uint32_t uoff = static_cast<uint32_t>(final_off);
+        const bool in_range = (uoff >= q.min_offset && uoff <= q.max_offset);
+        const bool aligned = (q.required_align <= 1u) || ((uoff % q.required_align) == 0u);
+        if (in_range && aligned) {
+            mask |= 0x02u;
+        }
+    }
+    // Bit 2: access size matches expected_access_sz (0 = wildcard)
+    if (q.expected_access_sz == 0u || res.access_size == q.expected_access_sz) {
+        mask |= 0x04u;
+    }
+    // Bit 3: read/write direction (0 = read, 1 = write, >=2 = wildcard)
+    if (q.require_write >= 2u ||
+        (q.require_write == 1u && res.is_write) ||
+        (q.require_write == 0u && !res.is_write)) {
+        mask |= 0x08u;
+    }
+
+    res.invariant_mask = mask;
+    res.valid = (mask == 0x0Fu);
+    return res;
+}
+
+// ============================================================================
+// 10a. Hardened OverrideTable
+// ============================================================================
+
+bool OverrideTable::LoadFromFile(const wchar_t* json_path,
+                                 const PeFingerprint& fp,
+                                 const PeView* verify_pe) {
+    *this = OverrideTable{};
+    if (!json_path || !json_path[0]) return false;
+
+    HANDLE h = CreateFileW(json_path, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+
+    LARGE_INTEGER fsz{};
+    static constexpr uint64_t kMaxOverrideFileBytes = 256u * 1024u;
+    if (!GetFileSizeEx(h, &fsz) || fsz.QuadPart <= 0 ||
+        static_cast<uint64_t>(fsz.QuadPart) > kMaxOverrideFileBytes) {
+        CloseHandle(h);
+        return false;
+    }
+
+    const size_t nbytes = static_cast<size_t>(fsz.QuadPart);
+    std::string content(nbytes, '\0');
+    DWORD got = 0u;
+    const BOOL ok = ReadFile(h, content.data(), static_cast<DWORD>(nbytes), &got, nullptr);
+    CloseHandle(h);
+    if (!ok || static_cast<size_t>(got) != nbytes) return false;
+
+    return ParseFromString(content.data(), content.size(), fp, verify_pe);
+}
+
+bool OverrideTable::ParseFromString(const char* json_text,
+                                    size_t len,
+                                    const PeFingerprint& fp,
+                                    const PeView* verify_pe) {
+    *this = OverrideTable{};
+    static constexpr size_t kMaxOverrideBytes = 256u * 1024u;
+    if (!json_text || len == 0u || len > kMaxOverrideBytes) return false;
+    if (fp.size_of_image == 0u) return false;
+
+    JsonVal root;
+    HardenedJsonParser parser(json_text, len);
+    if (!parser.ParseRootObject(root)) return false;
+
+    // Optional top-level status gate: if present, must be "VERIFIED".
+    if (const JsonVal* top_status = root.Find("status")) {
+        if (top_status->kind != JsonVal::Kind::Str || top_status->sval != "VERIFIED") {
+            return false;
+        }
+    }
+
+    auto match_pe_identity = [&fp](const JsonVal& obj,
+                                   uint32_t& out_size_of_image,
+                                   Sha256Digest& out_sha) noexcept -> bool {
+        const JsonVal* id_obj = &obj;
+        if (!obj.Find("size_of_image") && !obj.Find("pe_sha256")) {
+            if (const JsonVal* pe_sub = obj.Find("pe")) {
+                if (pe_sub->kind == JsonVal::Kind::Obj) id_obj = pe_sub;
+            }
+        }
+
+        const JsonVal* sz_jv = id_obj->Find("size_of_image");
+        uint32_t json_sz = 0u;
+        if (!sz_jv || !ParseJsonU32(*sz_jv, json_sz) ||
+            json_sz == 0u || json_sz != fp.size_of_image) {
+            return false;
+        }
+
+        const JsonVal* sha_jv = id_obj->Find("pe_sha256");
+        if (!sha_jv || sha_jv->kind != JsonVal::Kind::Str) return false;
+        Sha256Digest parsed_sha{};
+        if (!parsed_sha.FromHex(sha_jv->sval.c_str()) || parsed_sha.IsZero()) return false;
+
+        const bool matches_file_sha = (fp.has_file_sha256 && !fp.pe_sha256.IsZero() && parsed_sha == fp.pe_sha256);
+        const bool matches_hdr_sha = (!fp.header_sha256.IsZero() && parsed_sha == fp.header_sha256);
+        if (!matches_file_sha && !matches_hdr_sha) return false;
+
+        if (const JsonVal* hdr_jv = id_obj->Find("header_sha256")) {
+            if (hdr_jv->kind != JsonVal::Kind::Str) return false;
+            Sha256Digest parsed_hdr{};
+            if (!parsed_hdr.FromHex(hdr_jv->sval.c_str()) || parsed_hdr.IsZero()) return false;
+            if (fp.header_sha256.IsZero() || parsed_hdr != fp.header_sha256) return false;
+        }
+
+        out_size_of_image = json_sz;
+        out_sha = parsed_sha;
+        return true;
+    };
+
+    const JsonVal* active_profile = nullptr;
+    uint32_t json_size_of_image = 0u;
+    Sha256Digest parsed_sha{};
+
+    // Support Book 20 "profiles" array as well as flat single-profile objects.
+    if (const JsonVal* profiles_jv = root.Find("profiles")) {
+        if (profiles_jv->kind != JsonVal::Kind::Arr) return false;
+        for (const auto& prof : profiles_jv->arr) {
+            if (prof.kind != JsonVal::Kind::Obj) return false;
+            if (const JsonVal* p_status = prof.Find("status")) {
+                if (p_status->kind != JsonVal::Kind::Str) return false;
+                if (p_status->sval != "VERIFIED") continue;
+            }
+            uint32_t cand_sz = 0u;
+            Sha256Digest cand_sha{};
+            if (match_pe_identity(prof, cand_sz, cand_sha)) {
+                if (active_profile != nullptr) {
+                    return false; // Fail-Closed on ambiguous duplicate matching profiles
+                }
+                active_profile = &prof;
+                json_size_of_image = cand_sz;
+                parsed_sha = cand_sha;
+            }
+        }
+        if (!active_profile) return false;
+    } else {
+        if (!match_pe_identity(root, json_size_of_image, parsed_sha)) return false;
+        active_profile = &root;
+    }
+
+    auto parse_kv_map = [](const JsonVal* map_jv,
+                           std::unordered_map<std::string, uint32_t>& dst,
+                           bool is_offset) -> bool {
+        if (!map_jv) return true;
+        if (map_jv->kind != JsonVal::Kind::Obj) return false;
+        for (const auto& kv : map_jv->obj) {
+            if (kv.first.empty()) return false;
+            const JsonVal& v = kv.second;
+            if (v.kind == JsonVal::Kind::Int || v.kind == JsonVal::Kind::Str) {
+                uint32_t num = 0u;
+                if (!ParseJsonU32(v, num)) return false;
+                dst[kv.first] = num;
+            } else if (v.kind == JsonVal::Kind::Obj) {
+                if (const JsonVal* st = v.Find("status")) {
+                    if (st->kind != JsonVal::Kind::Str) return false;
+                    if (st->sval != "VERIFIED") continue; // Skip non-VERIFIED entries
+                }
+                const JsonVal* num_jv = is_offset ? v.Find("offset") : v.Find("rva");
+                if (!num_jv) num_jv = v.Find("value");
+                if (!num_jv) num_jv = v.Find("val");
+                if (!num_jv && is_offset) num_jv = v.Find("rva");
+                if (!num_jv && !is_offset) num_jv = v.Find("offset");
+                uint32_t num = 0u;
+                if (!num_jv || !ParseJsonU32(*num_jv, num)) return false;
+                dst[kv.first] = num;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    const JsonVal* sym_a = active_profile->Find("sym_overrides");
+    const JsonVal* sym_b = active_profile->Find("symbol_overrides");
+    const JsonVal* sym_c = active_profile->Find("symbols");
+    const int sym_aliases = (sym_a ? 1 : 0) + (sym_b ? 1 : 0) + (sym_c ? 1 : 0);
+    if (sym_aliases > 1) {
+        *this = OverrideTable{};
+        return false;
+    }
+    const JsonVal* sym_jv = sym_a ? sym_a : (sym_b ? sym_b : sym_c);
+    if (!parse_kv_map(sym_jv, sym_overrides, false)) {
+        *this = OverrideTable{};
+        return false;
+    }
+
+    const JsonVal* off_a = active_profile->Find("off_overrides");
+    const JsonVal* off_b = active_profile->Find("offset_overrides");
+    const JsonVal* off_c = active_profile->Find("offsets");
+    const int off_aliases = (off_a ? 1 : 0) + (off_b ? 1 : 0) + (off_c ? 1 : 0);
+    if (off_aliases > 1) {
+        *this = OverrideTable{};
+        return false;
+    }
+    const JsonVal* off_jv = off_a ? off_a : (off_b ? off_b : off_c);
+    if (!parse_kv_map(off_jv, off_overrides, true)) {
+        *this = OverrideTable{};
+        return false;
+    }
+
+    if (const JsonVal* dis_jv = active_profile->Find("force_disable_subsystems")) {
+        if (dis_jv->kind != JsonVal::Kind::Arr) {
+            *this = OverrideTable{};
+            return false;
+        }
+        for (const auto& elem : dis_jv->arr) {
+            if (elem.kind != JsonVal::Kind::Str || elem.sval.empty()) {
+                *this = OverrideTable{};
+                return false;
+            }
+            force_disable_subsystems.push_back(elem.sval);
+        }
+    }
+
+    if (const JsonVal* probes_jv = active_profile->Find("anchor_probes")) {
+        if (probes_jv->kind != JsonVal::Kind::Arr) {
+            *this = OverrideTable{};
+            return false;
+        }
+        for (const auto& elem : probes_jv->arr) {
+            if (elem.kind != JsonVal::Kind::Obj) {
+                *this = OverrideTable{};
+                return false;
+            }
+            OverrideAnchorProbe probe{};
+            const JsonVal* rva_jv = elem.Find("rva");
+            const JsonVal* bytes_jv = elem.Find("bytes");
+            if (!rva_jv || !bytes_jv || !ParseJsonU32(*rva_jv, probe.rva) || probe.rva == 0u) {
+                *this = OverrideTable{};
+                return false;
+            }
+            if (bytes_jv->kind == JsonVal::Kind::Str) {
+                if (!ParseHexByteString(bytes_jv->sval, probe.bytes, probe.len)) {
+                    *this = OverrideTable{};
+                    return false;
+                }
+            } else if (bytes_jv->kind == JsonVal::Kind::Arr) {
+                if (bytes_jv->arr.empty() || bytes_jv->arr.size() > 16u) {
+                    *this = OverrideTable{};
+                    return false;
+                }
+                for (const auto& bv : bytes_jv->arr) {
+                    uint32_t bnum = 0u;
+                    if (!ParseJsonU32(bv, bnum) || bnum > 0xFFu) {
+                        *this = OverrideTable{};
+                        return false;
+                    }
+                    probe.bytes[probe.len++] = static_cast<uint8_t>(bnum);
+                }
+            } else {
+                *this = OverrideTable{};
+                return false;
+            }
+            anchor_probes.push_back(probe);
+        }
+    }
+
+    // Verify all anchor_probes (via POD SEH) and symbol RVA section bounds against PE memory.
+    if (verify_pe != nullptr) {
+        if (!verify_pe->valid) {
+            *this = OverrideTable{};
+            return false;
+        }
+        for (const auto& kv : sym_overrides) {
+            if (kv.second != 0u && !IsValidSymbolOverrideSectionRva(*verify_pe, kv.second)) {
+                *this = OverrideTable{};
+                return false;
+            }
+        }
+        for (const auto& probe : anchor_probes) {
+            if (probe.len == 0u || probe.len > 16u) {
+                *this = OverrideTable{};
+                return false;
+            }
+            if (!IsRvaInRealSection(*verify_pe, probe.rva, probe.len)) {
+                *this = OverrideTable{};
+                return false;
+            }
+            const uint8_t* ptr = verify_pe->RvaToPtr(probe.rva, probe.len);
+            uint8_t live_bytes[16]{};
+            if (!ptr ||
+                !SafeCopyBytesPod(reinterpret_cast<uintptr_t>(ptr), live_bytes, probe.len) ||
+                std::memcmp(live_bytes, probe.bytes, probe.len) != 0) {
+                *this = OverrideTable{};
+                return false;
+            }
+        }
+    }
+
+    // Compute deterministic sorted override_hash
+    uint64_t h = Fnv1a64(&json_size_of_image, sizeof(json_size_of_image));
+    h = Fnv1a64(parsed_sha.bytes, 32u, h);
+
+    {
+        std::vector<std::pair<std::string, uint32_t>> sorted_syms(sym_overrides.begin(), sym_overrides.end());
+        std::sort(sorted_syms.begin(), sorted_syms.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        const uint8_t tag = 0x01u;
+        h = Fnv1a64(&tag, 1u, h);
+        for (const auto& kv : sorted_syms) {
+            const uint32_t klen = static_cast<uint32_t>(kv.first.size());
+            h = Fnv1a64(&klen, sizeof(klen), h);
+            h = Fnv1a64(kv.first.data(), kv.first.size(), h);
+            h = Fnv1a64(&kv.second, sizeof(kv.second), h);
+        }
+    }
+    {
+        std::vector<std::pair<std::string, uint32_t>> sorted_offs(off_overrides.begin(), off_overrides.end());
+        std::sort(sorted_offs.begin(), sorted_offs.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        const uint8_t tag = 0x02u;
+        h = Fnv1a64(&tag, 1u, h);
+        for (const auto& kv : sorted_offs) {
+            const uint32_t klen = static_cast<uint32_t>(kv.first.size());
+            h = Fnv1a64(&klen, sizeof(klen), h);
+            h = Fnv1a64(kv.first.data(), kv.first.size(), h);
+            h = Fnv1a64(&kv.second, sizeof(kv.second), h);
+        }
+    }
+    {
+        std::vector<std::string> sorted_dis = force_disable_subsystems;
+        std::sort(sorted_dis.begin(), sorted_dis.end());
+        const uint8_t tag = 0x03u;
+        h = Fnv1a64(&tag, 1u, h);
+        for (const auto& s : sorted_dis) {
+            const uint32_t slen = static_cast<uint32_t>(s.size());
+            h = Fnv1a64(&slen, sizeof(slen), h);
+            h = Fnv1a64(s.data(), s.size(), h);
+        }
+    }
+    {
+        std::vector<OverrideAnchorProbe> sorted_probes = anchor_probes;
+        std::sort(sorted_probes.begin(), sorted_probes.end(),
+                  [](const OverrideAnchorProbe& a, const OverrideAnchorProbe& b) {
+                      if (a.rva != b.rva) return a.rva < b.rva;
+                      if (a.len != b.len) return a.len < b.len;
+                      return std::memcmp(a.bytes, b.bytes, a.len) < 0;
+                  });
+        const uint8_t tag = 0x04u;
+        h = Fnv1a64(&tag, 1u, h);
+        for (const auto& p : sorted_probes) {
+            h = Fnv1a64(&p.rva, sizeof(p.rva), h);
+            h = Fnv1a64(&p.len, sizeof(p.len), h);
+            h = Fnv1a64(p.bytes, p.len, h);
+        }
+    }
+
+    override_hash = h;
+    matched_pe = true;
+    return true;
+}
+
+bool OverrideTable::LookupSym(const char* name, uint32_t& out_rva) const noexcept {
+    if (!name || !name[0] || sym_overrides.empty()) return false;
+    try {
+        const auto it = sym_overrides.find(std::string(name));
+        if (it == sym_overrides.end()) return false;
+        out_rva = it->second;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool OverrideTable::LookupOff(const char* name, uint32_t& out_val) const noexcept {
+    if (!name || !name[0] || off_overrides.empty()) return false;
+    try {
+        const auto it = off_overrides.find(std::string(name));
+        if (it == off_overrides.end()) return false;
+        out_val = it->second;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool OverrideTable::IsSubsystemForceDisabled(const char* name) const noexcept {
+    if (!name || !name[0]) return false;
+    for (const auto& s : force_disable_subsystems) {
+        if (std::strcmp(s.c_str(), name) == 0) return true;
+    }
+    return false;
+}
+
+// ============================================================================
+// 10b. RvaDiskCache v4 (LoadWithAnchors / SaveWithAnchors, v3 untouched)
+// ============================================================================
+
+bool RvaDiskCache::LoadWithAnchors(const DiskCacheConfig& cfg,
+                                   const PeFingerprint& fp,
+                                   const PeView& pe,
+                                   uint64_t table_hash,
+                                   uint32_t expected_rva_count,
+                                   uint32_t expected_off_count,
+                                   uint32_t expected_extra_bytes,
+                                   std::vector<uint32_t>& out_rvas,
+                                   std::vector<uint32_t>& out_offs,
+                                   uint8_t* out_extra_blob) {
+    if (!cfg.cache_dir || !cfg.cache_dir[0] || !pe.valid) return false;
+    if (fp.size_of_image == 0u || fp.header_sha256.IsZero()) return false;
+    if (expected_extra_bytes > 0u && !out_extra_blob) return false;
+
+    static constexpr size_t kCachePathChars = 4096u;
+    std::vector<wchar_t> path(kCachePathChars, L'\0');
+    BuildCacheFilePathV4(cfg.cache_dir, cfg.file_prefix, fp, path.data(), path.size());
+
+    HANDLE h = CreateFileW(path.data(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+
+    LARGE_INTEGER fsz{};
+    static constexpr uint64_t kMaxCacheBytes = 64ULL * 1024ULL * 1024ULL;
+    if (!GetFileSizeEx(h, &fsz) ||
+        static_cast<uint64_t>(fsz.QuadPart) < sizeof(CacheHeaderV4) ||
+        static_cast<uint64_t>(fsz.QuadPart) > kMaxCacheBytes) {
+        CloseHandle(h);
+        return false;
+    }
+
+    const size_t total_bytes = static_cast<size_t>(fsz.QuadPart);
+    std::vector<uint8_t> buf(total_bytes);
+    DWORD got = 0u;
+    const BOOL ok = ReadFile(h, buf.data(), static_cast<DWORD>(total_bytes), &got, nullptr);
+    CloseHandle(h);
+    if (!ok || static_cast<size_t>(got) != total_bytes) return false;
+
+    CacheHeaderV4 hdr{};
+    std::memcpy(&hdr, buf.data(), sizeof(hdr));
+    const uint32_t expected_ver = (cfg.format_version >= kFormatVersionV4) ? cfg.format_version : kFormatVersionV4;
+
+    if (hdr.magic != cfg.magic || hdr.version != expected_ver ||
+        hdr.pe_timestamp != fp.time_date_stamp ||
+        hdr.pe_size_of_image != fp.size_of_image ||
+        hdr.pe_checksum != fp.checksum ||
+        std::memcmp(hdr.header_sha256, fp.header_sha256.bytes, 32u) != 0 ||
+        hdr.table_hash != table_hash ||
+        hdr.rva_count != expected_rva_count ||
+        hdr.off_count != expected_off_count ||
+        hdr.extra_bytes != expected_extra_bytes ||
+        hdr.anchor_count == 0u ||
+        hdr.anchor_count > 4096u) {
+        return false;
+    }
+
+    const uint64_t expected_bytes =
+        sizeof(CacheHeaderV4) +
+        (static_cast<uint64_t>(expected_rva_count) + expected_off_count) * sizeof(uint32_t) +
+        static_cast<uint64_t>(expected_extra_bytes) +
+        static_cast<uint64_t>(hdr.anchor_count) * sizeof(CacheAnchorDisk);
+    if (static_cast<uint64_t>(total_bytes) != expected_bytes) return false;
+
+    constexpr size_t kCrcStart = offsetof(CacheHeaderV4, pe_timestamp);
+    if (Crc32(buf.data() + kCrcStart, total_bytes - kCrcStart) != hdr.crc32) return false;
+
+    const uint8_t* payload = buf.data() + sizeof(CacheHeaderV4);
+    const size_t rva_bytes = static_cast<size_t>(expected_rva_count) * sizeof(uint32_t);
+    const size_t off_bytes = static_cast<size_t>(expected_off_count) * sizeof(uint32_t);
+    const uint8_t* anchor_ptr = payload + rva_bytes + off_bytes + expected_extra_bytes;
+
+    // Validate all cached RVAs are 0 or < pe.size_of_image before touching outputs.
+    for (uint32_t i = 0u; i < expected_rva_count; ++i) {
+        uint32_t rva_val = 0u;
+        std::memcpy(&rva_val, payload + static_cast<size_t>(i) * sizeof(uint32_t), sizeof(rva_val));
+        if (rva_val != 0u && rva_val >= pe.size_of_image) return false;
+    }
+
+    // Verify ALL stored anchor probes lie in a real section and match via POD SEH before touching outputs.
+    for (uint32_t i = 0u; i < hdr.anchor_count; ++i) {
+        CacheAnchorDisk a{};
+        std::memcpy(&a, anchor_ptr + static_cast<size_t>(i) * sizeof(CacheAnchorDisk), sizeof(a));
+        if (a.len == 0u || a.len > 16u) return false;
+        if (!IsRvaInRealSection(pe, a.rva, a.len)) return false;
+        const uint8_t* mem = pe.RvaToPtr(a.rva, a.len);
+        uint8_t live_bytes[16]{};
+        if (!mem ||
+            !SafeCopyBytesPod(reinterpret_cast<uintptr_t>(mem), live_bytes, a.len) ||
+            std::memcmp(live_bytes, a.bytes, a.len) != 0) {
+            return false;
+        }
+    }
+
+    out_rvas.resize(expected_rva_count);
+    out_offs.resize(expected_off_count);
+    if (expected_rva_count > 0u) {
+        std::memcpy(out_rvas.data(), payload, rva_bytes);
+    }
+    if (expected_off_count > 0u) {
+        std::memcpy(out_offs.data(), payload + rva_bytes, off_bytes);
+    }
+    if (expected_extra_bytes > 0u) {
+        std::memcpy(out_extra_blob, payload + rva_bytes + off_bytes, expected_extra_bytes);
+    }
+    return true;
+}
+
+bool RvaDiskCache::SaveWithAnchors(const DiskCacheConfig& cfg,
+                                   const PeFingerprint& fp,
+                                   uint64_t table_hash,
+                                   const std::vector<uint32_t>& rvas,
+                                   const std::vector<uint32_t>& offs,
+                                   const uint8_t* extra_blob,
+                                   uint32_t extra_bytes,
+                                   const std::vector<CacheAnchorCheck>& anchors) {
+    if (!cfg.cache_dir || !cfg.cache_dir[0]) return false;
+    if (fp.size_of_image == 0u || fp.header_sha256.IsZero()) return false;
+    if (extra_bytes > 0u && !extra_blob) return false;
+    if (anchors.empty() || anchors.size() > 4096u) return false;
+
+    for (const auto& a : anchors) {
+        if (a.len == 0u || a.len > 16u) return false;
+    }
+
+    static constexpr size_t kCachePathChars = 4096u;
+    std::vector<wchar_t> final_path(kCachePathChars, L'\0');
+    std::vector<wchar_t> tmp_path(kCachePathChars, L'\0');
+    BuildCacheFilePathV4(cfg.cache_dir, cfg.file_prefix, fp, final_path.data(), final_path.size());
+    _snwprintf_s(tmp_path.data(), tmp_path.size(), _TRUNCATE, L"%s.%lu.%lu.tmp",
+                 final_path.data(),
+                 static_cast<unsigned long>(GetCurrentProcessId()),
+                 static_cast<unsigned long>(GetCurrentThreadId()));
+
+    const size_t rva_bytes = rvas.size() * sizeof(uint32_t);
+    const size_t off_bytes = offs.size() * sizeof(uint32_t);
+    const size_t anchor_bytes = anchors.size() * sizeof(CacheAnchorDisk);
+    const size_t payload_sz = rva_bytes + off_bytes + static_cast<size_t>(extra_bytes) + anchor_bytes;
+    static constexpr size_t kMaxCacheBytes = 64u * 1024u * 1024u;
+    if (sizeof(CacheHeaderV4) + payload_sz > kMaxCacheBytes) return false;
+
+    std::vector<uint8_t> buf(sizeof(CacheHeaderV4) + payload_sz, 0u);
+    uint8_t* payload = buf.data() + sizeof(CacheHeaderV4);
+    if (!rvas.empty()) std::memcpy(payload, rvas.data(), rva_bytes);
+    if (!offs.empty()) std::memcpy(payload + rva_bytes, offs.data(), off_bytes);
+    if (extra_bytes > 0u) {
+        std::memcpy(payload + rva_bytes + off_bytes, extra_blob, extra_bytes);
+    }
+    uint8_t* anchor_dst = payload + rva_bytes + off_bytes + extra_bytes;
+    for (size_t i = 0; i < anchors.size(); ++i) {
+        CacheAnchorDisk disk{};
+        disk.rva = anchors[i].rva;
+        disk.len = anchors[i].len;
+        std::memcpy(disk.bytes, anchors[i].bytes, anchors[i].len);
+        std::memcpy(anchor_dst + i * sizeof(CacheAnchorDisk), &disk, sizeof(disk));
+    }
+
+    CacheHeaderV4 hdr{};
+    hdr.magic = cfg.magic;
+    hdr.version = (cfg.format_version >= kFormatVersionV4) ? cfg.format_version : kFormatVersionV4;
+    hdr.pe_timestamp = fp.time_date_stamp;
+    hdr.pe_size_of_image = fp.size_of_image;
+    hdr.pe_checksum = fp.checksum;
+    std::memcpy(hdr.header_sha256, fp.header_sha256.bytes, 32u);
+    hdr.table_hash = table_hash;
+    hdr.rva_count = static_cast<uint32_t>(rvas.size());
+    hdr.off_count = static_cast<uint32_t>(offs.size());
+    hdr.extra_bytes = extra_bytes;
+    hdr.anchor_count = static_cast<uint32_t>(anchors.size());
+    std::memcpy(buf.data(), &hdr, sizeof(hdr));
+
+    constexpr size_t kCrcStart = offsetof(CacheHeaderV4, pe_timestamp);
+    hdr.crc32 = Crc32(buf.data() + kCrcStart, buf.size() - kCrcStart);
+    std::memcpy(buf.data() + offsetof(CacheHeaderV4, crc32), &hdr.crc32, sizeof(hdr.crc32));
+
+    HANDLE h = CreateFileW(tmp_path.data(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0u;
+    const BOOL ok = WriteFile(h, buf.data(), static_cast<DWORD>(buf.size()), &written, nullptr);
+    CloseHandle(h);
+    if (!ok || static_cast<size_t>(written) != buf.size()) {
+        DeleteFileW(tmp_path.data());
+        return false;
+    }
+    if (!MoveFileExW(tmp_path.data(), final_path.data(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp_path.data());
+        return false;
+    }
+    return true;
+}
+
+} // namespace sig_engine
