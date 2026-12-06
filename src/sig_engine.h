@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 #include "sig_capability.h"
+#include "struct_offset_extractor.h"
 
 namespace sig_engine {
 
