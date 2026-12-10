@@ -6,28 +6,24 @@
 
 namespace sig_engine {
 
-// Cross-game engine optimization / instrumentation capability tags.
-// Matches Engine 6 (`sig_forge`) YAML target `capability` contract values.
 enum class EngineCapability : uint32_t {
-    None              = 0u, // Generic / untagged anchor
-    SaveParallelShard = 1u, // ParallelSaveArena / AsyncCommitSpool
-    AiExactPrune      = 2u, // WitnessCache / IntervalBoundPruner / EpochReadSnapshot
-    VfsAssetMeta      = 3u, // AssetMetaCache / LocDedupIndex
-    GfxUploadCoalesce = 4u, // GfxUploadCoalescer / FrameGovernor v2
-    SimCore           = 5u, // Core deterministic simulation hooks
-    ScriptJit         = 6u, // Trigger/effect/modifier bytecode & JIT hooks
-    MpTransfer        = 7u, // Multiplayer transfer / sync / checksum hooks
+    None              = 0u,
+    SaveParallelShard = 1u,
+    AiExactPrune      = 2u,
+    VfsAssetMeta      = 3u,
+    GfxUploadCoalesce = 4u,
+    SimCore           = 5u,
+    ScriptJit         = 6u,
+    MpTransfer        = 7u,
 };
 
 inline constexpr size_t kEngineCapabilityCount = 8u;
 
-// Determinism & multiplayer safety classification for an anchor contract.
-// Matches Engine 6 (`sig_forge`) YAML target `determinism_proof` values.
 enum class DeterminismProof : uint8_t {
-    BitExact                 = 0u, // Bit-for-bit identical simulation state & checksum
-    IoOnlyChecksumNeutral    = 1u, // Pure I/O / serialization path; checksum-neutral
-    VisualOnlyRenderIsolated = 2u, // Render/UI/GPU-only path; never touches simulation state
-    SinglePlayerOnly         = 3u, // Permitted only in single-player; MUST have mp_safe == false
+    BitExact                 = 0u,
+    IoOnlyChecksumNeutral    = 1u,
+    VisualOnlyRenderIsolated = 2u,
+    SinglePlayerOnly         = 3u, // MUST declare mp_safe == false
 };
 
 inline constexpr bool IsValidCapability(EngineCapability cap) noexcept {
@@ -137,7 +133,6 @@ inline constexpr bool ParseDeterminismProof(const char* name, DeterminismProof& 
     return ParseDeterminismProof(std::string_view{name}, out);
 }
 
-// Declarative per-anchor capability and determinism contract.
 struct AnchorContract {
     const char*      name            = nullptr;
     EngineCapability capability      = EngineCapability::None;
@@ -150,9 +145,7 @@ struct AnchorContract {
         return name != nullptr && name[0] != '\0';
     }
 
-    // Verifies contract-level invariants:
-    //   1. Known EngineCapability and DeterminismProof enumerants.
-    //   2. SinglePlayerOnly proof MUST declare mp_safe == false.
+    // Fail-closed: SinglePlayerOnly proof MUST declare mp_safe == false.
     constexpr bool IsValid() const noexcept {
         if (!IsValidCapability(capability) || !IsValidDeterminismProof(proof)) {
             return false;
@@ -163,18 +156,15 @@ struct AnchorContract {
         return true;
     }
 
-    // Effective MP safety (fail-closed if proof is SinglePlayerOnly or invalid).
     constexpr bool IsEffectiveMpSafe() const noexcept {
         return IsValid() && mp_safe && proof != DeterminismProof::SinglePlayerOnly;
     }
 
-    // Effective Ironman safety (fail-closed if contract itself is invalid).
     constexpr bool IsEffectiveIronmanSafe() const noexcept {
         return IsValid() && ironman_safe;
     }
 };
 
-// Per-capability anchor resolution & safety rollup.
 struct CapabilityBucket {
     EngineCapability capability             = EngineCapability::None;
     uint32_t         total_anchors          = 0u;
@@ -194,8 +184,6 @@ struct CapabilityBucket {
         return total_anchors > 0u;
     }
 
-    // True iff at least one anchor is registered and resolved, all required
-    // anchors resolved, and no contract invariant violations occurred.
     constexpr bool IsAvailable() const noexcept {
         return total_anchors > 0u && resolved_anchors > 0u &&
                missing_required == 0u && invariant_violations == 0u;
@@ -210,8 +198,7 @@ struct CapabilityBucket {
     }
 };
 
-// Zero-allocation, Loader-Lock-safe summary of anchor resolution and MP/Ironman invariants
-// across all EngineCapability buckets.
+// Zero-allocation, Loader-Lock-safe anchor resolution & safety rollup.
 struct CapabilityAuditSummary {
     std::array<CapabilityBucket, kEngineCapabilityCount> buckets{};
     uint32_t total_anchors          = 0u;

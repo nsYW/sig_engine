@@ -19,10 +19,7 @@ namespace sig_engine {
 
 namespace {
 
-// ============================================================================
-// POD-only SEH helpers (MSVC C2712-safe: no C++ objects with destructors)
-// ============================================================================
-
+// POD-only SEH helpers (MSVC C2712: no C++ objects with destructors in __try functions).
 bool SafeCopyBytesPod(uintptr_t src, void* dst, size_t len) noexcept {
     if (!src || !dst || len == 0u) return false;
     __try {
@@ -92,10 +89,6 @@ inline unsigned CalcWorkerCountResil(const PeView& pe, size_t max_chunks) noexce
     }
     return (hw == 0u) ? 1u : hw;
 }
-
-// ============================================================================
-// SHA-256 (FIPS 180-4) internals
-// ============================================================================
 
 constexpr uint32_t kSha256K[64] = {
     0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
@@ -181,10 +174,7 @@ inline int HexCharToNibble(char c) noexcept {
     return -1;
 }
 
-// ============================================================================
-// SPP64 64-prime table (all odd primes >= 3, coprime to 2^64)
-// ============================================================================
-
+// Odd primes >= 3 (coprime to 2^64) for multiplicative SPP64 hashing.
 constexpr uint64_t kSppPrimes[64] = {
       3ULL,   5ULL,   7ULL,  11ULL,  13ULL,  17ULL,  19ULL,  23ULL,
      29ULL,  31ULL,  37ULL,  41ULL,  43ULL,  47ULL,  53ULL,  59ULL,
@@ -216,8 +206,10 @@ struct DecodedX64Ex {
     bool    rex_b     = false;
     bool    is_vex    = false;
     bool    vex_l     = false;
-    bool    is_mem    = false;
-    bool    has_index = false;
+    bool    is_mem        = false;
+    bool    has_index     = false;
+    uint8_t sib_scale     = 0;    // 1, 2, 4, or 8 when has_index is true
+    uint8_t sib_index_reg = 0xFF; // 0..15 (includes REX.X) when has_index is true
 };
 
 DecodedX64Ex DecodeEx(const uint8_t* code, size_t max_len) noexcept {
@@ -302,6 +294,10 @@ DecodedX64Ex DecodeEx(const uint8_t* code, size_t max_len) noexcept {
             const uint8_t sib = code[ex.base.modrm_off + 1u];
             const uint8_t sib_idx = static_cast<uint8_t>(((sib >> 3) & 7u) | (ex.rex_x ? 8u : 0u));
             ex.has_index = (sib_idx != 4u);
+            if (ex.has_index) {
+                ex.sib_scale = static_cast<uint8_t>(1u << ((sib >> 6) & 3u));
+                ex.sib_index_reg = sib_idx;
+            }
         }
     }
     return ex;
@@ -402,13 +398,8 @@ int ClassifyInsnForSpp64(const DecodedX64Ex& ex) noexcept {
         return 59 + static_cast<int>(op & 3u);
     }
 
-    // 0F 38 / 0F 3A
     return 61 + static_cast<int>(op & 1u);
 }
-
-// ============================================================================
-// BoundedAffineSlicer helpers
-// ============================================================================
 
 inline bool CheckedAddS32(int32_t a, int32_t b, int32_t& out) noexcept {
     const int64_t sum = static_cast<int64_t>(a) + static_cast<int64_t>(b);
@@ -425,7 +416,17 @@ inline bool AffineValEquals(const AffineVal& a, const AffineVal& b) noexcept {
            a.deref_lvl == b.deref_lvl &&
            a.off[0] == b.off[0] &&
            a.off[1] == b.off[1] &&
-           a.off[2] == b.off[2];
+           a.off[2] == b.off[2] &&
+           a.stride == b.stride;
+}
+
+inline bool IsPowerOfTwoSibScale(uint8_t scale) noexcept {
+    return scale == 1u || scale == 2u || scale == 4u || scale == 8u;
+}
+
+inline bool IsStrideEligibleBase(const AffineVal& v) noexcept {
+    return (v.kind == AffineBaseKind::ArgReg || v.kind == AffineBaseKind::Deref1) &&
+           v.stride == 0u;
 }
 
 inline uint8_t NormalizeGpr8(uint8_t r, bool has_rex) noexcept {
@@ -820,7 +821,6 @@ void StepAffineInsn(const DecodedX64Ex& ex,
                 }
                 return;
             }
-            // Memory load into dst
             if (dst == 4u || !ex.rex_w) {
                 kill_gpr(dst);
                 return;
@@ -852,6 +852,32 @@ void StepAffineInsn(const DecodedX64Ex& ex,
                     if (v.kind == AffineBaseKind::ArgReg) v.kind = AffineBaseKind::Deref1;
                     else if (v.kind == AffineBaseKind::Deref1) v.kind = AffineBaseKind::Deref2;
                     st.gpr[dst] = v;
+                } else {
+                    st.gpr[dst] = AffineVal{};
+                }
+            } else if (ex.has_index && IsPowerOfTwoSibScale(ex.sib_scale)) {
+                AffineVal base_cand{};
+                bool found_base = false;
+                if (ex.base.base_reg < BoundedAffineSlicer::kNumGprs &&
+                    IsStrideEligibleBase(st.gpr[ex.base.base_reg])) {
+                    base_cand = st.gpr[ex.base.base_reg];
+                    found_base = true;
+                } else if (ex.sib_scale == 1u &&
+                           ex.sib_index_reg < BoundedAffineSlicer::kNumGprs &&
+                           IsStrideEligibleBase(st.gpr[ex.sib_index_reg])) {
+                    base_cand = st.gpr[ex.sib_index_reg];
+                    found_base = true;
+                }
+                int32_t next_off = 0;
+                if (found_base && base_cand.deref_lvl < 2u &&
+                    CheckedAddS32(base_cand.off[base_cand.deref_lvl], ex.base.disp32, next_off)) {
+                    base_cand.off[base_cand.deref_lvl] = next_off;
+                    base_cand.deref_lvl = static_cast<uint8_t>(base_cand.deref_lvl + 1u);
+                    base_cand.off[base_cand.deref_lvl] = 0;
+                    if (base_cand.kind == AffineBaseKind::ArgReg) base_cand.kind = AffineBaseKind::Deref1;
+                    else if (base_cand.kind == AffineBaseKind::Deref1) base_cand.kind = AffineBaseKind::Deref2;
+                    base_cand.stride = ex.sib_scale;
+                    st.gpr[dst] = base_cand;
                 } else {
                     st.gpr[dst] = AffineVal{};
                 }
@@ -907,6 +933,29 @@ void StepAffineInsn(const DecodedX64Ex& ex,
                 if (v.deref_lvl < 3u && CheckedAddS32(v.off[v.deref_lvl], ex.base.disp32, next_off)) {
                     v.off[v.deref_lvl] = next_off;
                     st.gpr[dst] = v;
+                } else {
+                    st.gpr[dst] = AffineVal{};
+                }
+            } else if (ex.rex_w && ex.has_index && !ex.base.has_rip_rel &&
+                       IsPowerOfTwoSibScale(ex.sib_scale)) {
+                AffineVal base_cand{};
+                bool found_base = false;
+                if (ex.base.base_reg < BoundedAffineSlicer::kNumGprs &&
+                    IsStrideEligibleBase(st.gpr[ex.base.base_reg])) {
+                    base_cand = st.gpr[ex.base.base_reg];
+                    found_base = true;
+                } else if (ex.sib_scale == 1u &&
+                           ex.sib_index_reg < BoundedAffineSlicer::kNumGprs &&
+                           IsStrideEligibleBase(st.gpr[ex.sib_index_reg])) {
+                    base_cand = st.gpr[ex.sib_index_reg];
+                    found_base = true;
+                }
+                int32_t next_off = 0;
+                if (found_base && base_cand.deref_lvl < 3u &&
+                    CheckedAddS32(base_cand.off[base_cand.deref_lvl], ex.base.disp32, next_off)) {
+                    base_cand.off[base_cand.deref_lvl] = next_off;
+                    base_cand.stride = ex.sib_scale;
+                    st.gpr[dst] = base_cand;
                 } else {
                     st.gpr[dst] = AffineVal{};
                 }
@@ -1156,10 +1205,7 @@ void StepAffineInsn(const DecodedX64Ex& ex,
     invalidate_stack_if_mem_write();
 }
 
-// ============================================================================
-// Minimal Hardened JSON DOM for OverrideTable (depth <= 8, keys <= 512, <= 256KB)
-// ============================================================================
-
+// Hardened JSON DOM for OverrideTable (depth <= 8, keys <= 512, <= 256 KB).
 struct JsonVal {
     enum class Kind : uint8_t { Null, Bool, Int, Str, Arr, Obj };
     Kind kind = Kind::Null;
@@ -1188,7 +1234,6 @@ public:
 
     HardenedJsonParser(const char* data, size_t len) noexcept
         : data_(data), len_(len), pos_(0u), key_count_(0u), node_count_(0u) {
-        // Strip optional UTF-8 BOM
         if (len_ >= 3u &&
             static_cast<uint8_t>(data_[0]) == 0xEFu &&
             static_cast<uint8_t>(data_[1]) == 0xBBu &&
@@ -1480,10 +1525,6 @@ bool ParseHexByteString(const std::string& s, uint8_t out_bytes[16], uint8_t& ou
     return out_len >= 1u;
 }
 
-// ============================================================================
-// RvaDiskCache v4 binary structures & path builder
-// ============================================================================
-
 #pragma pack(push, 1)
 struct CacheHeaderV4 {
     uint32_t magic;
@@ -1690,10 +1731,6 @@ bool ResolveVtableSiblingFromHits(const PeView& pe,
 }
 
 } // namespace
-
-// ============================================================================
-// 2. Zero-Dependency SHA-256 + PeFingerprint
-// ============================================================================
 
 bool Sha256Digest::IsZero() const noexcept {
     uint8_t acc = 0u;
@@ -1908,10 +1945,6 @@ bool ComputePeFingerprint(const PeView& pe,
     return true;
 }
 
-// ============================================================================
-// 3. EnumerateAllChunks (O(log N) via PeView::pdata_chain_index)
-// ============================================================================
-
 bool EnumerateAllChunks(const PeView& pe,
                         uint32_t primary_fn_begin,
                         std::vector<FnChunk>& out_chunks) {
@@ -1950,10 +1983,6 @@ bool EnumerateAllChunks(const PeView& pe,
     }
     return !out_chunks.empty();
 }
-
-// ============================================================================
-// 4. ResolveIatThunkCallers (FF 15 / 48 FF 15 / FF 25 / 48 FF 25 thunks)
-// ============================================================================
 
 bool ResolveIatThunkCallers(const PeView& pe,
                             const char* dll_name_ci,
@@ -2092,10 +2121,6 @@ bool ResolveIatThunkCallers(const PeView& pe,
     return !out_callers.empty();
 }
 
-// ============================================================================
-// 5. ResolveExportPrefix (C exact match or MSVC ?base_name@@ prefix)
-// ============================================================================
-
 bool ResolveExportPrefix(const PeView& pe,
                          const char* base_name,
                          uint32_t& out_rva) {
@@ -2180,10 +2205,6 @@ bool ResolveExportPrefix(const PeView& pe,
     return false;
 }
 
-// ============================================================================
-// 6. BatchFindImm32InText (64KB Bloom + open addressing + DecodeInsn verify)
-// ============================================================================
-
 void BatchFindImm32InText(const PeView& pe,
                           const uint32_t* imms,
                           size_t count,
@@ -2192,6 +2213,24 @@ void BatchFindImm32InText(const PeView& pe,
     out_hits.clear();
     out_hits.resize(count);
     if (!pe.valid || !imms || count == 0u || max_hits_per_imm == 0u) {
+        return;
+    }
+
+    if (pe.code_index) {
+        const PeCodeIndex& idx = *pe.code_index;
+        for (size_t i = 0u; i < count; ++i) {
+            const uint32_t v = imms[i];
+            const auto range = idx.FindImm32Refs(v);
+            if (range.first == range.second) continue;
+            const size_t avail = static_cast<size_t>(range.second - range.first);
+            const size_t take = (avail < max_hits_per_imm) ? avail : max_hits_per_imm;
+            auto& dst = out_hits[i];
+            dst.reserve(take);
+            for (size_t k = 0u; k < take; ++k) {
+                const Imm32RefEntry& e = range.first[k];
+                dst.push_back(Imm32Hit{e.insn_rva, e.fn_rva, e.imm32, e.opcode});
+            }
+        }
         return;
     }
 
@@ -2379,7 +2418,6 @@ void BatchFindImm32InText(const PeView& pe,
                     workers.emplace_back(worker_fn);
                 }
             } catch (...) {
-                // Fall back to executing remaining chunks on the current thread.
             }
             worker_fn();
             for (auto& w : workers) {
@@ -2411,10 +2449,6 @@ void BatchFindImm32InText(const PeView& pe,
                   vec.end());
     }
 }
-
-// ============================================================================
-// 7. ResolveVtableSibling & BatchResolveVtableSiblings (/GR- RTTI-less vtables)
-// ============================================================================
 
 bool ResolveVtableSibling(const PeView& pe,
                           uint32_t anchor_fn_rva,
@@ -2476,10 +2510,6 @@ void BatchResolveVtableSiblings(const PeView& pe,
         }
     }
 }
-
-// ============================================================================
-// 7b. VerifySafeProloguePatchEx (CET ENDBR64 + E8 tear + cold-chunk branches)
-// ============================================================================
 
 PatchSafetyStatus VerifySafeProloguePatchEx(const PeView& pe,
                                             uint32_t primary_fn_rva,
@@ -2632,10 +2662,6 @@ PatchSafetyStatus VerifySafeProloguePatchEx(const PeView& pe,
     return PatchSafetyStatus::Ok;
 }
 
-// ============================================================================
-// 8. ComputeFnSpp64 (64-bit odd-prime product aggregated across hot+cold chunks)
-// ============================================================================
-
 uint64_t ComputeFnSpp64(const PeView& pe,
                         uint32_t primary_fn_begin,
                         uint32_t max_insns) {
@@ -2672,10 +2698,6 @@ uint64_t ComputeFnSpp64(const PeView& pe,
 
     return (insn_count > 0u) ? product : 0ULL;
 }
-
-// ============================================================================
-// 9. BoundedAffineSlicer (16 GPR + 32 stack slots + nested LEA + 2-level deref)
-// ============================================================================
 
 AffineSliceResult BoundedAffineSlicer::SliceAt(const PeView& pe, const AffineSliceQuery& q) {
     AffineSliceResult res{};
@@ -2919,13 +2941,34 @@ AffineSliceResult BoundedAffineSlicer::SliceAt(const PeView& pe, const AffineSli
 
     const DecodedX64Ex target_ex = DecodeEx(code + target_off, static_cast<size_t>(span - target_off));
     if (target_ex.base.len == 0u || !target_ex.is_mem) return res;
-    // Reject SIB indexed addressing and EVEX disp8*N compressed displacements (mod == 1).
-    if (target_ex.has_index) return res;
+    // Reject EVEX disp8*N compressed displacements (mod == 1).
     if (target_ex.base.is_evex && target_ex.mod == 1u) return res;
 
     AffineVal base_val{};
     int32_t disp = 0;
-    if (target_ex.base.has_rip_rel && target_ex.base.disp_size == 4u) {
+    bool sib_stride_active = false;
+    uint32_t sib_stride_val = 0u;
+    int32_t sib_disp_val = 0;
+
+    if (target_ex.has_index) {
+        if (target_ex.base.has_rip_rel || !IsPowerOfTwoSibScale(target_ex.sib_scale)) {
+            return res;
+        }
+        if (target_ex.base.base_reg < kNumGprs &&
+            IsStrideEligibleBase(st.gpr[target_ex.base.base_reg])) {
+            base_val = st.gpr[target_ex.base.base_reg];
+        } else if (target_ex.sib_scale == 1u &&
+                   target_ex.sib_index_reg < kNumGprs &&
+                   IsStrideEligibleBase(st.gpr[target_ex.sib_index_reg])) {
+            base_val = st.gpr[target_ex.sib_index_reg];
+        } else {
+            return res;
+        }
+        disp = target_ex.base.disp32;
+        sib_stride_active = true;
+        sib_stride_val = target_ex.sib_scale;
+        sib_disp_val = target_ex.base.disp32;
+    } else if (target_ex.base.has_rip_rel && target_ex.base.disp_size == 4u) {
         const int64_t tgt = static_cast<int64_t>(q.target_insn_rva) + target_ex.base.len + target_ex.base.disp32;
         if (tgt < 0 || tgt > 0x7FFFFFFFLL) return res;
         base_val.kind = AffineBaseKind::Global;
@@ -2936,6 +2979,11 @@ AffineSliceResult BoundedAffineSlicer::SliceAt(const PeView& pe, const AffineSli
     } else if (target_ex.base.base_reg < kNumGprs) {
         base_val = st.gpr[target_ex.base.base_reg];
         disp = target_ex.base.disp32;
+        if (base_val.stride != 0u) {
+            sib_stride_active = true;
+            sib_stride_val = base_val.stride;
+            sib_disp_val = target_ex.base.disp32;
+        }
     } else {
         return res;
     }
@@ -2948,6 +2996,9 @@ AffineSliceResult BoundedAffineSlicer::SliceAt(const PeView& pe, const AffineSli
     res.offsets[0] = base_val.off[0];
     res.offsets[1] = base_val.off[1];
     res.offsets[2] = base_val.off[2];
+    res.has_sib_stride = sib_stride_active;
+    res.stride = sib_stride_val;
+    res.sib_disp = sib_disp_val;
 
     int32_t final_off = 0;
     if (!CheckedAddS32(res.offsets[res.deref_lvl], disp, final_off)) return res;
@@ -2955,13 +3006,10 @@ AffineSliceResult BoundedAffineSlicer::SliceAt(const PeView& pe, const AffineSli
 
     ClassifyMemAccess(target_ex, res.access_size, res.is_write);
 
-    // 4-fold invariant checks
     uint8_t mask = 0u;
-    // Bit 0: deref level matches expected_derefs
     if (res.deref_lvl == q.expected_derefs) {
         mask |= 0x01u;
     }
-    // Bit 1: offset range [min_offset, max_offset] & required_align
     if (final_off >= 0) {
         const uint32_t uoff = static_cast<uint32_t>(final_off);
         const bool in_range = (uoff >= q.min_offset && uoff <= q.max_offset);
@@ -2970,25 +3018,1106 @@ AffineSliceResult BoundedAffineSlicer::SliceAt(const PeView& pe, const AffineSli
             mask |= 0x02u;
         }
     }
-    // Bit 2: access size matches expected_access_sz (0 = wildcard)
     if (q.expected_access_sz == 0u || res.access_size == q.expected_access_sz) {
         mask |= 0x04u;
     }
-    // Bit 3: read/write direction (0 = read, 1 = write, >=2 = wildcard)
     if (q.require_write >= 2u ||
         (q.require_write == 1u && res.is_write) ||
         (q.require_write == 0u && !res.is_write)) {
         mask |= 0x08u;
     }
 
+    const bool stride_ok = (q.expected_stride == 0u) || (res.stride == q.expected_stride);
     res.invariant_mask = mask;
-    res.valid = (mask == 0x0Fu);
+    res.valid = (mask == 0x0Fu) && stride_ok;
     return res;
 }
 
-// ============================================================================
-// 10a. Hardened OverrideTable
-// ============================================================================
+namespace {
+
+bool DecodeImmAluCmp(const DecodedX64Ex& ex,
+                     const uint8_t* insn_bytes,
+                     uint8_t& out_kind,
+                     uint8_t& out_reg,
+                     int64_t& out_imm) noexcept {
+    // out_kind: 1 = ADD, 2 = SUB, 3 = CMP, 4 = TEST_SELF
+    if (ex.is_vex || ex.map != 0u || ex.is_mem) return false;
+    const uint8_t op = ex.op;
+
+    if (op == 0x83u && ex.base.imm_size == 1u) {
+        if (ex.modrm_reg == 0u) out_kind = 1u;
+        else if (ex.modrm_reg == 5u) out_kind = 2u;
+        else if (ex.modrm_reg == 7u) out_kind = 3u;
+        else return false;
+        out_reg = ex.rm_field;
+        out_imm = static_cast<int8_t>(insn_bytes[ex.base.imm_off]);
+        return true;
+    }
+    if (op == 0x81u && (ex.base.imm_size == 4u || ex.base.imm_size == 2u)) {
+        if (ex.modrm_reg == 0u) out_kind = 1u;
+        else if (ex.modrm_reg == 5u) out_kind = 2u;
+        else if (ex.modrm_reg == 7u) out_kind = 3u;
+        else return false;
+        out_reg = ex.rm_field;
+        if (ex.base.imm_size == 4u) {
+            out_imm = sig_x64::ReadS32(insn_bytes + ex.base.imm_off);
+        } else {
+            int16_t s16 = 0;
+            std::memcpy(&s16, insn_bytes + ex.base.imm_off, 2u);
+            out_imm = s16;
+        }
+        return true;
+    }
+    if ((op == 0x05u || op == 0x2Du || op == 0x3Du) &&
+        (ex.base.imm_size == 4u || ex.base.imm_size == 2u)) {
+        out_kind = (op == 0x05u) ? 1u : ((op == 0x2Du) ? 2u : 3u);
+        out_reg = 0u;
+        if (ex.base.imm_size == 4u) {
+            out_imm = sig_x64::ReadS32(insn_bytes + ex.base.imm_off);
+        } else {
+            int16_t s16 = 0;
+            std::memcpy(&s16, insn_bytes + ex.base.imm_off, 2u);
+            out_imm = s16;
+        }
+        return true;
+    }
+    if (op == 0x80u && ex.base.imm_size == 1u) {
+        if (ex.modrm_reg == 0u) out_kind = 1u;
+        else if (ex.modrm_reg == 5u) out_kind = 2u;
+        else if (ex.modrm_reg == 7u) out_kind = 3u;
+        else return false;
+        out_reg = NormalizeGpr8(ex.rm_field, ex.has_rex);
+        out_imm = static_cast<uint8_t>(insn_bytes[ex.base.imm_off]);
+        return true;
+    }
+    if ((op == 0x04u || op == 0x2Cu || op == 0x3Cu) && ex.base.imm_size == 1u) {
+        out_kind = (op == 0x04u) ? 1u : ((op == 0x2Cu) ? 2u : 3u);
+        out_reg = 0u;
+        out_imm = static_cast<uint8_t>(insn_bytes[ex.base.imm_off]);
+        return true;
+    }
+    if (op == 0xFFu && (ex.modrm_reg == 0u || ex.modrm_reg == 1u)) {
+        out_kind = (ex.modrm_reg == 0u) ? 1u : 2u;
+        out_reg = ex.rm_field;
+        out_imm = 1;
+        return true;
+    }
+    if (op == 0x85u && ex.reg_field == ex.rm_field) {
+        out_kind = 4u;
+        out_reg = ex.rm_field;
+        out_imm = 0;
+        return true;
+    }
+    if (op == 0x84u) {
+        const uint8_t r1 = NormalizeGpr8(ex.reg_field, ex.has_rex);
+        const uint8_t r2 = NormalizeGpr8(ex.rm_field, ex.has_rex);
+        if (r1 == r2) {
+            out_kind = 4u;
+            out_reg = r2;
+            out_imm = 0;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool DecodeJccOrJmp(const DecodedX64Ex& ex,
+                    const uint8_t* insn_bytes,
+                    uint32_t cur_rva,
+                    bool& out_is_uncond_jmp,
+                    uint8_t& out_cc,
+                    uint32_t& out_target) noexcept {
+    out_is_uncond_jmp = false;
+    out_cc = 0xFFu;
+    out_target = 0u;
+    if (ex.is_vex) return false;
+    int64_t rel = 0;
+    if (ex.map == 0u && ex.op == 0xEBu && ex.base.imm_size == 1u) {
+        out_is_uncond_jmp = true;
+        rel = static_cast<int8_t>(insn_bytes[ex.base.imm_off]);
+    } else if (ex.map == 0u && ex.op == 0xE9u && ex.base.is_direct_jmp_rel32) {
+        out_is_uncond_jmp = true;
+        rel = ex.base.rel32;
+    } else if (ex.map == 0u && ex.op >= 0x70u && ex.op <= 0x7Fu && ex.base.imm_size == 1u) {
+        out_cc = static_cast<uint8_t>(ex.op & 0x0Fu);
+        rel = static_cast<int8_t>(insn_bytes[ex.base.imm_off]);
+    } else if (ex.map == 1u && ex.op >= 0x80u && ex.op <= 0x8Fu && ex.base.is_jcc_rel32) {
+        out_cc = static_cast<uint8_t>(ex.op & 0x0Fu);
+        rel = ex.base.rel32;
+    } else {
+        return false;
+    }
+    const int64_t tgt = static_cast<int64_t>(cur_rva) + static_cast<int64_t>(ex.base.len) + rel;
+    if (tgt < 0 || tgt > 0xFFFFFFFFLL) return false;
+    out_target = static_cast<uint32_t>(tgt);
+    return true;
+}
+
+inline bool IsOrderedSplitCc(uint8_t cc) noexcept {
+    // JB(2), JAE(3), JBE(6), JA(7), JL(12), JGE(13), JLE(14), JG(15)
+    return cc == 0x2u || cc == 0x3u || cc == 0x6u || cc == 0x7u ||
+           cc == 0xCu || cc == 0xDu || cc == 0xEu || cc == 0xFu;
+}
+
+enum class JmpValKind : uint8_t {
+    Unknown       = 0,
+    RipAddr       = 1,
+    BoundedIndex  = 2,
+    IndirectIndex = 3,
+    TableOffset   = 4,
+    JumpTarget    = 5
+};
+
+struct JmpRegVal {
+    JmpValKind kind        = JmpValKind::Unknown;
+    int64_t    delta       = 0;   // Unknown: cumulative sub delta from original discriminant
+    uint32_t   rip_rva     = 0u;  // RipAddr: base RVA (0 for __ImageBase, or table RVA)
+    int64_t    base_case   = 0;   // BoundedIndex..JumpTarget: minimum case value
+    uint32_t   count       = 0u;  // number of index slots [0..count)
+    uint32_t   default_rva = 0u;  // optional default branch target
+    uint8_t    shift       = 0u;  // left-shift applied to index (e.g. shl r, 2)
+    bool       has_idx_tbl = false;
+    uint32_t   idx_tbl_rva = 0u;
+    uint8_t    idx_elem_sz = 0u;  // 1 (byte) or 2 (word)
+    uint32_t   jmp_tbl_rva = 0u;
+    uint32_t   base_rva    = 0u;  // JumpTarget: added base RVA
+};
+
+struct JmpBlockState {
+    uint32_t  rva            = 0u;
+    JmpRegVal gpr[16]{};
+    bool      last_cmp_valid = false;
+    uint8_t   last_cmp_reg   = 0xFFu;
+    int64_t   last_cmp_imm   = 0;
+};
+
+void EmitJumpTableCases(const PeView& pe,
+                        const std::vector<FnChunk>& chunks,
+                        const JmpRegVal& jt,
+                        std::vector<SwitchCaseEntry>& out_cases) {
+    if (jt.count == 0u || jt.count > 4096u) return;
+    if (jt.jmp_tbl_rva == 0u || jt.jmp_tbl_rva >= pe.size_of_image) return;
+    if (jt.has_idx_tbl && (jt.idx_tbl_rva == 0u || jt.idx_tbl_rva >= pe.size_of_image ||
+                           (jt.idx_elem_sz != 1u && jt.idx_elem_sz != 2u))) {
+        return;
+    }
+
+    auto in_fn_chunks = [&chunks](uint32_t rva) noexcept -> bool {
+        for (const auto& c : chunks) {
+            if (rva >= c.begin_rva && rva < c.end_rva) return true;
+        }
+        return false;
+    };
+
+    std::vector<SwitchCaseEntry> cand;
+    cand.reserve(jt.count);
+    for (uint32_t i = 0u; i < jt.count; ++i) {
+        uint32_t tbl_idx = i;
+        if (jt.has_idx_tbl) {
+            const uint64_t idx_rva64 = static_cast<uint64_t>(jt.idx_tbl_rva) +
+                                       static_cast<uint64_t>(i) * static_cast<uint64_t>(jt.idx_elem_sz);
+            if (idx_rva64 + jt.idx_elem_sz > static_cast<uint64_t>(pe.size_of_image)) return;
+            const uint8_t* ip = pe.RvaToPtr(static_cast<uint32_t>(idx_rva64), jt.idx_elem_sz);
+            if (!ip) return;
+            if (jt.idx_elem_sz == 1u) {
+                tbl_idx = ip[0];
+            } else {
+                uint16_t u16 = 0u;
+                std::memcpy(&u16, ip, 2u);
+                tbl_idx = u16;
+            }
+            if (tbl_idx > 4096u) return;
+        }
+
+        const uint64_t entry_rva64 = static_cast<uint64_t>(jt.jmp_tbl_rva) +
+                                     static_cast<uint64_t>(tbl_idx) * 4ULL;
+        if (entry_rva64 + 4ULL > static_cast<uint64_t>(pe.size_of_image)) return;
+        uint32_t raw_u32 = 0u;
+        if (!pe.ReadU32(static_cast<uint32_t>(entry_rva64), raw_u32)) return;
+        const int64_t tgt64 = static_cast<int64_t>(jt.base_rva) +
+                              static_cast<int64_t>(static_cast<int32_t>(raw_u32));
+        if (tgt64 <= 0 || tgt64 >= static_cast<int64_t>(pe.size_of_image)) return;
+        const uint32_t tgt_rva = static_cast<uint32_t>(tgt64);
+        if (!in_fn_chunks(tgt_rva)) return;
+
+        if (jt.default_rva != 0u && tgt_rva == jt.default_rva) continue;
+        cand.push_back(SwitchCaseEntry{jt.base_case + static_cast<int64_t>(i), tgt_rva});
+    }
+    if (!cand.empty()) {
+        out_cases.insert(out_cases.end(), cand.begin(), cand.end());
+    }
+}
+
+void EmitAbsPtrTableCases(const PeView& pe,
+                          const std::vector<FnChunk>& chunks,
+                          uint32_t jmp_tbl_rva,
+                          const JmpRegVal& idx_val,
+                          std::vector<SwitchCaseEntry>& out_cases) {
+    if (idx_val.count == 0u || idx_val.count > 4096u) return;
+    if (jmp_tbl_rva == 0u || jmp_tbl_rva >= pe.size_of_image) return;
+    auto in_fn_chunks = [&chunks](uint32_t rva) noexcept -> bool {
+        for (const auto& c : chunks) {
+            if (rva >= c.begin_rva && rva < c.end_rva) return true;
+        }
+        return false;
+    };
+
+    std::vector<SwitchCaseEntry> cand;
+    cand.reserve(idx_val.count);
+    for (uint32_t i = 0u; i < idx_val.count; ++i) {
+        uint32_t tbl_idx = i;
+        if (idx_val.kind == JmpValKind::IndirectIndex) {
+            const uint64_t idx_rva64 = static_cast<uint64_t>(idx_val.idx_tbl_rva) +
+                                       static_cast<uint64_t>(i) * static_cast<uint64_t>(idx_val.idx_elem_sz);
+            if (idx_rva64 + idx_val.idx_elem_sz > static_cast<uint64_t>(pe.size_of_image)) return;
+            const uint8_t* ip = pe.RvaToPtr(static_cast<uint32_t>(idx_rva64), idx_val.idx_elem_sz);
+            if (!ip) return;
+            if (idx_val.idx_elem_sz == 1u) {
+                tbl_idx = ip[0];
+            } else {
+                uint16_t u16 = 0u;
+                std::memcpy(&u16, ip, 2u);
+                tbl_idx = u16;
+            }
+            if (tbl_idx > 4096u) return;
+        }
+        const uint64_t slot_rva64 = static_cast<uint64_t>(jmp_tbl_rva) +
+                                    static_cast<uint64_t>(tbl_idx) * 8ULL;
+        if (slot_rva64 + 8ULL > static_cast<uint64_t>(pe.size_of_image)) return;
+        uint32_t tgt_rva = 0u;
+        if (!pe.ReadPtrRva(static_cast<uint32_t>(slot_rva64), tgt_rva)) return;
+        if (!in_fn_chunks(tgt_rva)) return;
+        if (idx_val.default_rva != 0u && tgt_rva == idx_val.default_rva) continue;
+        cand.push_back(SwitchCaseEntry{idx_val.base_case + static_cast<int64_t>(i), tgt_rva});
+    }
+    if (!cand.empty()) {
+        out_cases.insert(out_cases.end(), cand.begin(), cand.end());
+    }
+}
+
+void RecoverRvaJumpTables(const PeView& pe,
+                          const std::vector<FnChunk>& chunks,
+                          std::vector<SwitchCaseEntry>& out_cases) {
+    if (chunks.empty()) return;
+
+    auto find_chunk_slice = [&](uint32_t rva, const uint8_t*& out_ptr, uint32_t& out_rem) noexcept -> bool {
+        for (const auto& ch : chunks) {
+            if (rva >= ch.begin_rva && rva < ch.end_rva) {
+                const uint32_t rem = ch.end_rva - rva;
+                const uint8_t* p = pe.RvaToPtr(rva, rem);
+                if (!p) return false;
+                out_ptr = p;
+                out_rem = rem;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    auto in_fn_chunks = [&chunks](uint32_t rva) noexcept -> bool {
+        for (const auto& ch : chunks) {
+            if (rva >= ch.begin_rva && rva < ch.end_rva) return true;
+        }
+        return false;
+    };
+
+    std::vector<JmpBlockState> worklist;
+    worklist.reserve(64u);
+    std::unordered_map<uint32_t, uint8_t> visit_count;
+    visit_count.reserve(128u);
+
+    for (const auto& ch : chunks) {
+        if (ch.is_primary) {
+            JmpBlockState init{};
+            init.rva = ch.begin_rva;
+            worklist.push_back(init);
+            break;
+        }
+    }
+    if (worklist.empty()) {
+        JmpBlockState init{};
+        init.rva = chunks[0].begin_rva;
+        worklist.push_back(init);
+    }
+
+    auto enqueue = [&](const JmpBlockState& st) {
+        if (worklist.size() >= 512u || !in_fn_chunks(st.rva)) return;
+        uint8_t& vc = visit_count[st.rva];
+        if (vc >= 2u) return;
+        ++vc;
+        worklist.push_back(st);
+    };
+
+    visit_count[worklist[0].rva] = 1u;
+    size_t total_steps = 0u;
+    static constexpr size_t kMaxTotalSteps = 8192u;
+    static constexpr uint32_t kMaxSwitchCount = 4096u;
+
+    for (size_t wi = 0u; wi < worklist.size() && total_steps < kMaxTotalSteps; ++wi) {
+        JmpBlockState st = worklist[wi];
+        const uint8_t* ptr = nullptr;
+        uint32_t rem = 0u;
+        if (!find_chunk_slice(st.rva, ptr, rem)) continue;
+
+        uint32_t off = 0u;
+        while (off < rem && total_steps < kMaxTotalSteps) {
+            const uint32_t cur_rva = st.rva + off;
+            const DecodedX64Ex ex = DecodeEx(ptr + off, static_cast<size_t>(rem - off));
+            if (ex.base.len == 0u) break;
+            ++total_steps;
+            const uint32_t next_rva = cur_rva + ex.base.len;
+
+            if (ex.base.is_endbr64 ||
+                (!ex.is_vex && ex.map == 0u && ex.op == 0x90u && !ex.rex_b) ||
+                (!ex.is_vex && ex.map == 1u && ex.op == 0x1Fu)) {
+                off += ex.base.len;
+                continue;
+            }
+
+            // Branches / jumps
+            bool is_uncond_jmp = false;
+            uint8_t cc = 0xFFu;
+            uint32_t br_tgt = 0u;
+            if (DecodeJccOrJmp(ex, ptr + off, cur_rva, is_uncond_jmp, cc, br_tgt)) {
+                if (is_uncond_jmp) {
+                    JmpBlockState nxt = st;
+                    nxt.rva = br_tgt;
+                    enqueue(nxt);
+                    break;
+                }
+                if (st.last_cmp_valid && st.last_cmp_reg < 16u &&
+                    st.last_cmp_imm >= 0 && st.last_cmp_imm <= static_cast<int64_t>(kMaxSwitchCount)) {
+                    const uint8_t r = st.last_cmp_reg;
+                    const int64_t base_c = (st.gpr[r].kind == JmpValKind::Unknown) ? st.gpr[r].delta : 0;
+                    if (cc == 0x7u || cc == 0x3u) {
+                        // JA (<= max) or JAE (< max) to default: fallthrough is bounded!
+                        const uint32_t cnt = static_cast<uint32_t>(st.last_cmp_imm) + ((cc == 0x7u) ? 1u : 0u);
+                        JmpBlockState taken = st;
+                        taken.rva = br_tgt;
+                        enqueue(taken);
+                        if (cnt > 0u && cnt <= kMaxSwitchCount + 1u) {
+                            JmpRegVal bv{};
+                            bv.kind = JmpValKind::BoundedIndex;
+                            bv.base_case = base_c;
+                            bv.count = cnt;
+                            bv.default_rva = br_tgt;
+                            st.gpr[r] = bv;
+                        }
+                        off += ex.base.len;
+                        continue;
+                    }
+                    if (cc == 0x6u || cc == 0x2u) {
+                        // JBE (<= max) or JB (< max) to in-range dispatch: taken branch is bounded!
+                        const uint32_t cnt = static_cast<uint32_t>(st.last_cmp_imm) + ((cc == 0x6u) ? 1u : 0u);
+                        JmpBlockState taken = st;
+                        taken.rva = br_tgt;
+                        if (cnt > 0u && cnt <= kMaxSwitchCount + 1u) {
+                            JmpRegVal bv{};
+                            bv.kind = JmpValKind::BoundedIndex;
+                            bv.base_case = base_c;
+                            bv.count = cnt;
+                            bv.default_rva = next_rva;
+                            taken.gpr[r] = bv;
+                        }
+                        enqueue(taken);
+                        off += ex.base.len;
+                        continue;
+                    }
+                }
+                JmpBlockState taken = st;
+                taken.rva = br_tgt;
+                enqueue(taken);
+                off += ex.base.len;
+                continue;
+            }
+
+            // Terminators / calls
+            if (!ex.is_vex && ex.map == 0u &&
+                (ex.op == 0xC2u || ex.op == 0xC3u || ex.op == 0xCCu)) {
+                break;
+            }
+            if (!ex.is_vex && ex.map == 1u && ex.op == 0x0Bu) {
+                break;
+            }
+            if (!ex.is_vex && ex.map == 0u &&
+                (ex.op == 0xE8u || (ex.op == 0xFFu && (ex.modrm_reg == 2u || ex.modrm_reg == 3u)))) {
+                static constexpr uint8_t kVol[7] = {0u, 1u, 2u, 8u, 9u, 10u, 11u};
+                for (uint8_t vr : kVol) st.gpr[vr] = JmpRegVal{};
+                st.last_cmp_valid = false;
+                off += ex.base.len;
+                continue;
+            }
+
+            // Indirect JMP (FF /4)
+            if (!ex.is_vex && ex.map == 0u && ex.op == 0xFFu && ex.modrm_reg == 4u) {
+                if (!ex.is_mem) {
+                    const JmpRegVal& tv = st.gpr[ex.rm_field];
+                    if (tv.kind == JmpValKind::JumpTarget) {
+                        EmitJumpTableCases(pe, chunks, tv, out_cases);
+                    }
+                } else if (ex.has_index && !ex.base.has_rip_rel && ex.sib_scale == 8u &&
+                           ex.base.base_reg < 16u && ex.sib_index_reg < 16u) {
+                    const JmpRegVal& bv = st.gpr[ex.base.base_reg];
+                    const JmpRegVal& iv = st.gpr[ex.sib_index_reg];
+                    if (bv.kind == JmpValKind::RipAddr &&
+                        (iv.kind == JmpValKind::BoundedIndex || iv.kind == JmpValKind::IndirectIndex)) {
+                        const int64_t tbl64 = static_cast<int64_t>(bv.rip_rva) + ex.base.disp32;
+                        if (tbl64 > 0 && tbl64 < static_cast<int64_t>(pe.size_of_image)) {
+                            EmitAbsPtrTableCases(pe, chunks, static_cast<uint32_t>(tbl64), iv, out_cases);
+                        }
+                    }
+                }
+                break;
+            }
+
+            // Immediate ALU / CMP / INC / DEC / TEST
+            uint8_t alu_kind = 0u, alu_reg = 0u;
+            int64_t alu_imm = 0;
+            if (DecodeImmAluCmp(ex, ptr + off, alu_kind, alu_reg, alu_imm)) {
+                if (alu_kind == 3u) {
+                    st.last_cmp_valid = true;
+                    st.last_cmp_reg = alu_reg;
+                    st.last_cmp_imm = alu_imm;
+                } else if (alu_kind == 4u) {
+                    st.last_cmp_valid = true;
+                    st.last_cmp_reg = alu_reg;
+                    st.last_cmp_imm = 0;
+                } else if (alu_kind == 1u || alu_kind == 2u) {
+                    const int64_t delta_adj = (alu_kind == 2u) ? alu_imm : -alu_imm;
+                    if (st.gpr[alu_reg].kind == JmpValKind::Unknown) {
+                        st.gpr[alu_reg].delta += delta_adj;
+                    } else {
+                        st.gpr[alu_reg] = JmpRegVal{};
+                        st.gpr[alu_reg].delta = delta_adj;
+                    }
+                    st.last_cmp_valid = false;
+                }
+                off += ex.base.len;
+                continue;
+            }
+
+            // LEA (8D)
+            if (!ex.is_vex && ex.map == 0u && ex.op == 0x8Du && ex.is_mem) {
+                const uint8_t dst = ex.reg_field;
+                if (ex.base.has_rip_rel && ex.base.disp_size == 4u) {
+                    const int64_t tgt = static_cast<int64_t>(cur_rva) + ex.base.len + ex.base.disp32;
+                    if (tgt >= 0 && tgt < static_cast<int64_t>(pe.size_of_image)) {
+                        JmpRegVal rv{};
+                        rv.kind = JmpValKind::RipAddr;
+                        rv.rip_rva = static_cast<uint32_t>(tgt);
+                        st.gpr[dst] = rv;
+                    } else {
+                        st.gpr[dst] = JmpRegVal{};
+                    }
+                } else if (!ex.has_index && ex.base.base_reg < 16u) {
+                    const JmpRegVal& src = st.gpr[ex.base.base_reg];
+                    if (src.kind == JmpValKind::Unknown) {
+                        JmpRegVal nv{};
+                        nv.kind = JmpValKind::Unknown;
+                        nv.delta = src.delta - static_cast<int64_t>(ex.base.disp32);
+                        st.gpr[dst] = nv;
+                    } else if (src.kind == JmpValKind::RipAddr) {
+                        const int64_t shifted = static_cast<int64_t>(src.rip_rva) + ex.base.disp32;
+                        if (shifted >= 0 && shifted < static_cast<int64_t>(pe.size_of_image)) {
+                            JmpRegVal nv{};
+                            nv.kind = JmpValKind::RipAddr;
+                            nv.rip_rva = static_cast<uint32_t>(shifted);
+                            st.gpr[dst] = nv;
+                        } else {
+                            st.gpr[dst] = JmpRegVal{};
+                        }
+                    } else {
+                        st.gpr[dst] = JmpRegVal{};
+                    }
+                } else if (ex.rex_w && ex.has_index && ex.sib_scale == 1u && ex.base.disp32 == 0 &&
+                           ex.base.base_reg < 16u && ex.sib_index_reg < 16u) {
+                    const JmpRegVal& a = st.gpr[ex.base.base_reg];
+                    const JmpRegVal& b = st.gpr[ex.sib_index_reg];
+                    if (a.kind == JmpValKind::TableOffset && b.kind == JmpValKind::RipAddr) {
+                        JmpRegVal jt = a;
+                        jt.kind = JmpValKind::JumpTarget;
+                        jt.base_rva = b.rip_rva;
+                        st.gpr[dst] = jt;
+                    } else if (b.kind == JmpValKind::TableOffset && a.kind == JmpValKind::RipAddr) {
+                        JmpRegVal jt = b;
+                        jt.kind = JmpValKind::JumpTarget;
+                        jt.base_rva = a.rip_rva;
+                        st.gpr[dst] = jt;
+                    } else {
+                        st.gpr[dst] = JmpRegVal{};
+                    }
+                } else {
+                    st.gpr[dst] = JmpRegVal{};
+                }
+                off += ex.base.len;
+                continue;
+            }
+
+            // CDQE (48 98): preserves RAX state
+            if (!ex.is_vex && ex.map == 0u && ex.op == 0x98u) {
+                off += ex.base.len;
+                continue;
+            }
+
+            // MOV / MOVSXD reg-to-reg (89 / 8B / 63 !is_mem)
+            if (!ex.is_vex && ex.map == 0u && !ex.is_mem &&
+                (ex.op == 0x89u || ex.op == 0x8Bu || ex.op == 0x63u)) {
+                const uint8_t dst = (ex.op == 0x89u) ? ex.rm_field : ex.reg_field;
+                const uint8_t src = (ex.op == 0x89u) ? ex.reg_field : ex.rm_field;
+                st.gpr[dst] = st.gpr[src];
+                off += ex.base.len;
+                continue;
+            }
+
+            // MOVZX reg-to-reg (0F B6 / 0F B7 !is_mem)
+            if (!ex.is_vex && ex.map == 1u && !ex.is_mem && (ex.op == 0xB6u || ex.op == 0xB7u)) {
+                st.gpr[ex.reg_field] = st.gpr[ex.rm_field];
+                off += ex.base.len;
+                continue;
+            }
+
+            // MOVZX dst, byte/word ptr [base + idx + disp] (indirect index table load!)
+            if (!ex.is_vex && ex.map == 1u && ex.is_mem && !ex.base.has_rip_rel &&
+                (ex.op == 0xB6u || ex.op == 0xB7u)) {
+                const uint8_t dst = ex.reg_field;
+                const uint8_t elem_sz = (ex.op == 0xB6u) ? 1u : 2u;
+                bool matched_idx = false;
+                if (ex.has_index && ex.base.base_reg < 16u && ex.sib_index_reg < 16u) {
+                    const JmpRegVal& bv = st.gpr[ex.base.base_reg];
+                    const JmpRegVal& iv = st.gpr[ex.sib_index_reg];
+                    if (bv.kind == JmpValKind::RipAddr && iv.kind == JmpValKind::BoundedIndex &&
+                        static_cast<uint32_t>(ex.sib_scale << iv.shift) == elem_sz) {
+                        const int64_t tbl64 = static_cast<int64_t>(bv.rip_rva) + ex.base.disp32;
+                        if (tbl64 > 0 && tbl64 < static_cast<int64_t>(pe.size_of_image)) {
+                            JmpRegVal nv{};
+                            nv.kind = JmpValKind::IndirectIndex;
+                            nv.idx_tbl_rva = static_cast<uint32_t>(tbl64);
+                            nv.idx_elem_sz = elem_sz;
+                            nv.base_case = iv.base_case;
+                            nv.count = iv.count;
+                            nv.default_rva = iv.default_rva;
+                            st.gpr[dst] = nv;
+                            matched_idx = true;
+                        }
+                    } else if (elem_sz == 1u && ex.sib_scale == 1u &&
+                               iv.kind == JmpValKind::RipAddr && bv.kind == JmpValKind::BoundedIndex &&
+                               bv.shift == 0u) {
+                        const int64_t tbl64 = static_cast<int64_t>(iv.rip_rva) + ex.base.disp32;
+                        if (tbl64 > 0 && tbl64 < static_cast<int64_t>(pe.size_of_image)) {
+                            JmpRegVal nv{};
+                            nv.kind = JmpValKind::IndirectIndex;
+                            nv.idx_tbl_rva = static_cast<uint32_t>(tbl64);
+                            nv.idx_elem_sz = 1u;
+                            nv.base_case = bv.base_case;
+                            nv.count = bv.count;
+                            nv.default_rva = bv.default_rva;
+                            st.gpr[dst] = nv;
+                            matched_idx = true;
+                        }
+                    }
+                }
+                if (!matched_idx) st.gpr[dst] = JmpRegVal{};
+                off += ex.base.len;
+                continue;
+            }
+
+            // MOVSXD / MOV32 dst, dword ptr [r_base + r_idx*4 + disp] (RVA jump table load!)
+            if (!ex.is_vex && ex.map == 0u && ex.is_mem && !ex.base.has_rip_rel &&
+                (ex.op == 0x63u || (ex.op == 0x8Bu && !ex.rex_w && !ex.has_66))) {
+                const uint8_t dst = ex.reg_field;
+                bool matched_tbl = false;
+                if (ex.has_index && ex.base.base_reg < 16u && ex.sib_index_reg < 16u) {
+                    const JmpRegVal& bv = st.gpr[ex.base.base_reg];
+                    const JmpRegVal& iv = st.gpr[ex.sib_index_reg];
+                    auto try_make_tbl = [&](const JmpRegVal& rip_v, const JmpRegVal& idx_v, uint32_t eff_scale) {
+                        if (rip_v.kind != JmpValKind::RipAddr) return;
+                        if (idx_v.kind != JmpValKind::BoundedIndex && idx_v.kind != JmpValKind::IndirectIndex) return;
+                        if (eff_scale != 4u) return;
+                        const int64_t tbl64 = static_cast<int64_t>(rip_v.rip_rva) + ex.base.disp32;
+                        if (tbl64 <= 0 || tbl64 >= static_cast<int64_t>(pe.size_of_image)) return;
+                        JmpRegVal nv{};
+                        nv.kind = JmpValKind::TableOffset;
+                        nv.jmp_tbl_rva = static_cast<uint32_t>(tbl64);
+                        nv.base_case = idx_v.base_case;
+                        nv.count = idx_v.count;
+                        nv.default_rva = idx_v.default_rva;
+                        if (idx_v.kind == JmpValKind::IndirectIndex) {
+                            nv.has_idx_tbl = true;
+                            nv.idx_tbl_rva = idx_v.idx_tbl_rva;
+                            nv.idx_elem_sz = idx_v.idx_elem_sz;
+                        }
+                        st.gpr[dst] = nv;
+                        matched_tbl = true;
+                    };
+                    try_make_tbl(bv, iv, static_cast<uint32_t>(ex.sib_scale) << iv.shift);
+                    if (!matched_tbl && ex.sib_scale == 1u) {
+                        try_make_tbl(iv, bv, 1u << bv.shift);
+                    }
+                }
+                if (!matched_tbl) st.gpr[dst] = JmpRegVal{};
+                off += ex.base.len;
+                continue;
+            }
+
+            // ADD r64, r64 (01 / 03 !is_mem rex_w): r_off += r_base
+            if (!ex.is_vex && ex.map == 0u && !ex.is_mem && ex.rex_w &&
+                (ex.op == 0x01u || ex.op == 0x03u)) {
+                const uint8_t dst = (ex.op == 0x01u) ? ex.rm_field : ex.reg_field;
+                const uint8_t src = (ex.op == 0x01u) ? ex.reg_field : ex.rm_field;
+                const JmpRegVal& dv = st.gpr[dst];
+                const JmpRegVal& sv = st.gpr[src];
+                if (dv.kind == JmpValKind::TableOffset && sv.kind == JmpValKind::RipAddr) {
+                    JmpRegVal jt = dv;
+                    jt.kind = JmpValKind::JumpTarget;
+                    jt.base_rva = sv.rip_rva;
+                    st.gpr[dst] = jt;
+                } else if (sv.kind == JmpValKind::TableOffset && dv.kind == JmpValKind::RipAddr) {
+                    JmpRegVal jt = sv;
+                    jt.kind = JmpValKind::JumpTarget;
+                    jt.base_rva = dv.rip_rva;
+                    st.gpr[dst] = jt;
+                } else {
+                    st.gpr[dst] = JmpRegVal{};
+                }
+                st.last_cmp_valid = false;
+                off += ex.base.len;
+                continue;
+            }
+
+            // SHL r, imm8 (C1 /4)
+            if (!ex.is_vex && ex.map == 0u && !ex.is_mem && ex.op == 0xC1u &&
+                ex.modrm_reg == 4u && ex.base.imm_size == 1u) {
+                const uint8_t dst = ex.rm_field;
+                const uint8_t sh = ptr[off + ex.base.imm_off];
+                if ((st.gpr[dst].kind == JmpValKind::BoundedIndex ||
+                     st.gpr[dst].kind == JmpValKind::IndirectIndex) &&
+                    sh <= 3u && st.gpr[dst].shift + sh <= 3u) {
+                    st.gpr[dst].shift = static_cast<uint8_t>(st.gpr[dst].shift + sh);
+                } else {
+                    st.gpr[dst] = JmpRegVal{};
+                }
+                st.last_cmp_valid = false;
+                off += ex.base.len;
+                continue;
+            }
+
+            // Conservative clobber for other instructions that write a GPR or flags.
+            if (!ex.is_vex && ex.map == 0u) {
+                if (ex.op == 0x8Bu || ex.op == 0x8Au || ex.op == 0x63u || ex.op == 0x69u || ex.op == 0x6Bu) {
+                    st.gpr[ex.reg_field] = JmpRegVal{};
+                } else if (ex.op >= 0xB0u && ex.op <= 0xBFu) {
+                    const uint8_t raw = static_cast<uint8_t>(
+                        ((ex.op >= 0xB8u) ? (ex.op - 0xB8u) : (ex.op - 0xB0u)) | (ex.rex_b ? 8u : 0u));
+                    st.gpr[raw & 0x0Fu] = JmpRegVal{};
+                } else if (ex.op >= 0x58u && ex.op <= 0x5Fu) {
+                    const uint8_t r = static_cast<uint8_t>((ex.op - 0x58u) | (ex.rex_b ? 8u : 0u));
+                    st.gpr[r & 0x0Fu] = JmpRegVal{};
+                } else if (!ex.is_mem && (ex.op == 0x31u || ex.op == 0x33u || ex.op == 0x29u || ex.op == 0x2Bu ||
+                                          ex.op == 0x09u || ex.op == 0x0Bu || ex.op == 0x21u || ex.op == 0x23u ||
+                                          ex.op == 0xC7u || ex.op == 0xC6u)) {
+                    const uint8_t dst = (ex.op == 0x33u || ex.op == 0x2Bu || ex.op == 0x0Bu || ex.op == 0x23u)
+                                            ? ex.reg_field
+                                            : ex.rm_field;
+                    st.gpr[dst] = JmpRegVal{};
+                    st.last_cmp_valid = false;
+                } else if (ex.op < 0x40u || ex.op == 0x80u || ex.op == 0x81u || ex.op == 0x83u ||
+                           ex.op == 0x84u || ex.op == 0x85u || ex.op == 0xF6u || ex.op == 0xF7u) {
+                    st.last_cmp_valid = false;
+                }
+            } else if (!ex.is_vex && ex.map == 1u) {
+                if (ex.op == 0xBEu || ex.op == 0xBFu || ex.op == 0xAFu ||
+                    (ex.op >= 0x40u && ex.op <= 0x4Fu)) {
+                    st.gpr[ex.reg_field] = JmpRegVal{};
+                }
+            }
+
+            off += ex.base.len;
+        }
+    }
+}
+
+struct TreeNodeState {
+    uint32_t rva                 = 0u;
+    bool     tracked[16]{};
+    int64_t  delta[16]{};
+    bool     last_cmp_valid      = false;
+    uint8_t  last_cmp_reg        = 0xFFu;
+    int64_t  last_cmp_imm        = 0;
+    uint8_t  non_dispatch_budget = 4u;
+};
+
+void RecoverCmpSubSwitchTrees(const PeView& pe,
+                              const std::vector<FnChunk>& chunks,
+                              std::vector<SwitchCaseEntry>& out_cases) {
+    if (chunks.empty()) return;
+
+    auto find_chunk_slice = [&](uint32_t rva, const uint8_t*& out_ptr, uint32_t& out_rem) noexcept -> bool {
+        for (const auto& ch : chunks) {
+            if (rva >= ch.begin_rva && rva < ch.end_rva) {
+                const uint32_t rem = ch.end_rva - rva;
+                const uint8_t* p = pe.RvaToPtr(rva, rem);
+                if (!p) return false;
+                out_ptr = p;
+                out_rem = rem;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    auto in_fn_chunks = [&chunks](uint32_t rva) noexcept -> bool {
+        for (const auto& ch : chunks) {
+            if (rva >= ch.begin_rva && rva < ch.end_rva) return true;
+        }
+        return false;
+    };
+
+    // Track (rva, reg) pairs already consumed by an accepted higher-level switch tree.
+    std::unordered_map<uint64_t, bool> consumed_roots;
+    consumed_roots.reserve(64u);
+
+    auto make_root_key = [](uint32_t rva, uint8_t reg) noexcept -> uint64_t {
+        return (static_cast<uint64_t>(rva) << 4u) | static_cast<uint64_t>(reg & 0x0Fu);
+    };
+
+    // Scan chunks in ascending RVA order so tree roots are explored before their child subtrees.
+    for (const auto& ch : chunks) {
+        if (ch.end_rva <= ch.begin_rva) continue;
+        const uint32_t span = ch.end_rva - ch.begin_rva;
+        const uint8_t* code = pe.RvaToPtr(ch.begin_rva, span);
+        if (!code) continue;
+
+        uint32_t off = 0u;
+        while (off < span) {
+            const uint32_t start_rva = ch.begin_rva + off;
+            const DecodedX64Ex ex = DecodeEx(code + off, static_cast<size_t>(span - off));
+            if (ex.base.len == 0u) {
+                ++off;
+                continue;
+            }
+
+            uint8_t alu_kind = 0u, root_reg = 0u;
+            int64_t alu_imm = 0;
+            if (DecodeImmAluCmp(ex, code + off, alu_kind, root_reg, alu_imm) &&
+                root_reg != 4u && root_reg != 5u &&
+                consumed_roots.find(make_root_key(start_rva, root_reg)) == consumed_roots.end()) {
+                // Quick pre-check: instruction must be followed within <= 4 insns by a conditional branch.
+                bool has_nearby_jcc = false;
+                uint32_t probe_off = off + ex.base.len;
+                for (int k = 0; k < 4 && probe_off < span; ++k) {
+                    const DecodedX64Ex pex = DecodeEx(code + probe_off, static_cast<size_t>(span - probe_off));
+                    if (pex.base.len == 0u) break;
+                    bool uj = false;
+                    uint8_t pcc = 0xFFu;
+                    uint32_t ptgt = 0u;
+                    if (DecodeJccOrJmp(pex, code + probe_off, ch.begin_rva + probe_off, uj, pcc, ptgt)) {
+                        if (!uj && (pcc == 0x4u || pcc == 0x5u || IsOrderedSplitCc(pcc))) {
+                            has_nearby_jcc = true;
+                        }
+                        break;
+                    }
+                    probe_off += pex.base.len;
+                }
+
+                if (has_nearby_jcc) {
+                    TreeNodeState init{};
+                    init.rva = start_rva;
+                    init.tracked[root_reg] = true;
+                    init.delta[root_reg] = 0;
+
+                    std::vector<TreeNodeState> wl;
+                    wl.reserve(32u);
+                    wl.push_back(init);
+
+                    std::unordered_map<uint32_t, uint8_t> local_visits;
+                    local_visits.reserve(64u);
+                    local_visits[start_rva] = 1u;
+
+                    std::vector<SwitchCaseEntry> tree_cases;
+                    std::vector<std::pair<uint32_t, uint8_t>> touched_dispatch;
+
+                    auto push_state = [&](const TreeNodeState& ns) {
+                        if (wl.size() >= 128u || !in_fn_chunks(ns.rva)) return;
+                        uint8_t& vc = local_visits[ns.rva];
+                        if (vc >= 2u) return;
+                        ++vc;
+                        wl.push_back(ns);
+                    };
+
+                    size_t steps = 0u;
+                    for (size_t wi = 0u; wi < wl.size() && steps < 512u; ++wi) {
+                        TreeNodeState st = wl[wi];
+                        const uint8_t* ptr = nullptr;
+                        uint32_t rem = 0u;
+                        if (!find_chunk_slice(st.rva, ptr, rem)) continue;
+
+                        uint32_t loff = 0u;
+                        while (loff < rem && steps < 512u) {
+                            const uint32_t cur_rva = st.rva + loff;
+                            const DecodedX64Ex tex = DecodeEx(ptr + loff, static_cast<size_t>(rem - loff));
+                            if (tex.base.len == 0u) break;
+                            ++steps;
+                            const uint32_t next_rva = cur_rva + tex.base.len;
+
+                            if (tex.base.is_endbr64 ||
+                                (!tex.is_vex && tex.map == 0u && tex.op == 0x90u && !tex.rex_b) ||
+                                (!tex.is_vex && tex.map == 1u && tex.op == 0x1Fu)) {
+                                loff += tex.base.len;
+                                continue;
+                            }
+
+                            // Stop on call / ret / int3 / ud2 / indirect jmp
+                            if (!tex.is_vex && tex.map == 0u &&
+                                (tex.op == 0xE8u || tex.op == 0xC2u || tex.op == 0xC3u || tex.op == 0xCCu ||
+                                 (tex.op == 0xFFu && tex.modrm_reg >= 2u && tex.modrm_reg <= 5u))) {
+                                break;
+                            }
+                            if (!tex.is_vex && tex.map == 1u && tex.op == 0x0Bu) {
+                                break;
+                            }
+
+                            // Stop on memory writes (dispatch blocks don't write memory)
+                            if (tex.is_mem) {
+                                uint8_t acc_sz = 0u;
+                                bool is_wr = false;
+                                ClassifyMemAccess(tex, acc_sz, is_wr);
+                                if (is_wr) break;
+                            }
+
+                            bool uj = false;
+                            uint8_t cc = 0xFFu;
+                            uint32_t br_tgt = 0u;
+                            if (DecodeJccOrJmp(tex, ptr + loff, cur_rva, uj, cc, br_tgt)) {
+                                if (uj) {
+                                    TreeNodeState nxt = st;
+                                    nxt.rva = br_tgt;
+                                    push_state(nxt);
+                                    break;
+                                }
+                                if (!st.last_cmp_valid || st.last_cmp_reg >= 16u ||
+                                    !st.tracked[st.last_cmp_reg]) {
+                                    break;
+                                }
+                                const int64_t cval = st.last_cmp_imm + st.delta[st.last_cmp_reg];
+                                if (cc == 0x4u) {
+                                    if (in_fn_chunks(br_tgt)) {
+                                        tree_cases.push_back(SwitchCaseEntry{cval, br_tgt});
+                                    }
+                                    loff += tex.base.len;
+                                    continue;
+                                }
+                                if (cc == 0x5u) {
+                                    if (in_fn_chunks(next_rva) && in_fn_chunks(br_tgt) && br_tgt != next_rva) {
+                                        tree_cases.push_back(SwitchCaseEntry{cval, next_rva});
+                                        TreeNodeState nxt = st;
+                                        nxt.rva = br_tgt;
+                                        push_state(nxt);
+                                    }
+                                    break;
+                                }
+                                if (IsOrderedSplitCc(cc)) {
+                                    if (in_fn_chunks(br_tgt)) {
+                                        TreeNodeState taken = st;
+                                        taken.rva = br_tgt;
+                                        push_state(taken);
+                                    }
+                                    loff += tex.base.len;
+                                    continue;
+                                }
+                                break;
+                            }
+
+                            uint8_t tk = 0u, tr = 0u;
+                            int64_t timm = 0;
+                            if (DecodeImmAluCmp(tex, ptr + loff, tk, tr, timm)) {
+                                if (st.tracked[tr]) {
+                                    if (tk == 2u) {
+                                        st.delta[tr] += timm;
+                                        st.last_cmp_valid = true;
+                                        st.last_cmp_reg = tr;
+                                        st.last_cmp_imm = 0;
+                                    } else if (tk == 1u) {
+                                        st.delta[tr] -= timm;
+                                        st.last_cmp_valid = true;
+                                        st.last_cmp_reg = tr;
+                                        st.last_cmp_imm = 0;
+                                    } else if (tk == 3u) {
+                                        st.last_cmp_valid = true;
+                                        st.last_cmp_reg = tr;
+                                        st.last_cmp_imm = timm;
+                                    } else if (tk == 4u) {
+                                        st.last_cmp_valid = true;
+                                        st.last_cmp_reg = tr;
+                                        st.last_cmp_imm = 0;
+                                    }
+                                    st.non_dispatch_budget = 4u;
+                                    touched_dispatch.emplace_back(cur_rva, tr);
+                                } else {
+                                    st.last_cmp_valid = false;
+                                    if (st.non_dispatch_budget == 0u) break;
+                                    --st.non_dispatch_budget;
+                                }
+                                loff += tex.base.len;
+                                continue;
+                            }
+
+                            // Copy / offset-adjust instructions that preserve flags
+                            if (!tex.is_vex && tex.map == 0u && !tex.is_mem &&
+                                (tex.op == 0x89u || tex.op == 0x8Bu || tex.op == 0x63u)) {
+                                const uint8_t dst = (tex.op == 0x89u) ? tex.rm_field : tex.reg_field;
+                                const uint8_t src = (tex.op == 0x89u) ? tex.reg_field : tex.rm_field;
+                                st.tracked[dst] = st.tracked[src];
+                                st.delta[dst] = st.delta[src];
+                                loff += tex.base.len;
+                                continue;
+                            }
+                            if (!tex.is_vex && tex.map == 1u && !tex.is_mem &&
+                                (tex.op == 0xB6u || tex.op == 0xB7u)) {
+                                st.tracked[tex.reg_field] = st.tracked[tex.rm_field];
+                                st.delta[tex.reg_field] = st.delta[tex.rm_field];
+                                loff += tex.base.len;
+                                continue;
+                            }
+                            if (!tex.is_vex && tex.map == 0u && tex.op == 0x98u) {
+                                loff += tex.base.len;
+                                continue;
+                            }
+                            if (!tex.is_vex && tex.map == 0u && tex.op == 0x8Du && tex.is_mem) {
+                                const uint8_t dst = tex.reg_field;
+                                if (!tex.has_index && !tex.base.has_rip_rel &&
+                                    tex.base.base_reg < 16u && st.tracked[tex.base.base_reg]) {
+                                    st.tracked[dst] = true;
+                                    st.delta[dst] = st.delta[tex.base.base_reg] -
+                                                    static_cast<int64_t>(tex.base.disp32);
+                                } else {
+                                    st.tracked[dst] = false;
+                                }
+                                loff += tex.base.len;
+                                continue;
+                            }
+
+                            // Non-dispatch instruction: clobber written GPR and burn budget.
+                            if (st.non_dispatch_budget == 0u) break;
+                            --st.non_dispatch_budget;
+                            if (!tex.is_vex && tex.map == 0u) {
+                                if (tex.op == 0x8Bu || tex.op == 0x8Au || tex.op == 0x63u ||
+                                    tex.op == 0x69u || tex.op == 0x6Bu) {
+                                    st.tracked[tex.reg_field] = false;
+                                } else if (tex.op >= 0xB0u && tex.op <= 0xBFu) {
+                                    const uint8_t raw = static_cast<uint8_t>(
+                                        ((tex.op >= 0xB8u) ? (tex.op - 0xB8u) : (tex.op - 0xB0u)) |
+                                        (tex.rex_b ? 8u : 0u));
+                                    st.tracked[raw & 0x0Fu] = false;
+                                } else if (tex.op < 0x40u || tex.op == 0x80u || tex.op == 0x81u ||
+                                           tex.op == 0x83u || tex.op == 0x84u || tex.op == 0x85u ||
+                                           tex.op == 0xF6u || tex.op == 0xF7u) {
+                                    st.last_cmp_valid = false;
+                                }
+                            }
+                            bool any_tracked = false;
+                            for (size_t r = 0u; r < 16u; ++r) {
+                                if (st.tracked[r]) {
+                                    any_tracked = true;
+                                    break;
+                                }
+                            }
+                            if (!any_tracked) break;
+
+                            loff += tex.base.len;
+                        }
+                    }
+
+                    if (tree_cases.size() >= 2u) {
+                        std::sort(tree_cases.begin(), tree_cases.end(),
+                                  [](const SwitchCaseEntry& a, const SwitchCaseEntry& b) noexcept {
+                                      if (a.case_value != b.case_value) return a.case_value < b.case_value;
+                                      return a.target_rva < b.target_rva;
+                                  });
+                        tree_cases.erase(
+                            std::unique(tree_cases.begin(), tree_cases.end(),
+                                        [](const SwitchCaseEntry& a, const SwitchCaseEntry& b) noexcept {
+                                            return a.case_value == b.case_value && a.target_rva == b.target_rva;
+                                        }),
+                            tree_cases.end());
+
+                        size_t distinct_vals = 1u;
+                        for (size_t ci = 1u; ci < tree_cases.size(); ++ci) {
+                            if (tree_cases[ci].case_value != tree_cases[ci - 1u].case_value) {
+                                ++distinct_vals;
+                            }
+                        }
+                        if (distinct_vals >= 2u) {
+                            out_cases.insert(out_cases.end(), tree_cases.begin(), tree_cases.end());
+                            for (const auto& td : touched_dispatch) {
+                                consumed_roots[make_root_key(td.first, td.second)] = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            off += ex.base.len;
+        }
+    }
+}
+
+} // namespace
+
+bool RecoverSwitchTree(const PeView& pe,
+                       uint32_t fn_rva,
+                       std::vector<SwitchCaseEntry>& out_cases) {
+    out_cases.clear();
+    if (!pe.valid || fn_rva == 0u || !pe.IsExecRva(fn_rva, 1u)) return false;
+
+    std::vector<FnChunk> chunks;
+    if (!EnumerateAllChunks(pe, fn_rva, chunks) || chunks.empty()) {
+        // Fallback for leaf functions without a .pdata entry: bound by the containing
+        // executable section end, the next .pdata function start, and a 4KB cap.
+        uint32_t sec_end = 0u;
+        if (pe.text.ContainsRva(fn_rva, 1u)) {
+            sec_end = pe.text.va + pe.text.SpanSize();
+        } else {
+            for (const auto& s : pe.all_sections) {
+                if ((s.characteristics & IMAGE_SCN_MEM_EXECUTE) != 0u && s.ContainsRva(fn_rva, 1u)) {
+                    sec_end = s.va + s.SpanSize();
+                    break;
+                }
+            }
+        }
+        if (sec_end <= fn_rva) return false;
+        uint32_t leaf_end = sec_end;
+        if (!pe.pdata_fns.empty()) {
+            auto it = std::upper_bound(
+                pe.pdata_fns.begin(), pe.pdata_fns.end(), fn_rva,
+                [](uint32_t val, const RuntimeFn& fn) noexcept { return val < fn.begin_rva; });
+            if (it != pe.pdata_fns.end() && it->begin_rva > fn_rva && it->begin_rva < leaf_end) {
+                leaf_end = it->begin_rva;
+            }
+        }
+        if (leaf_end - fn_rva > 4096u) {
+            leaf_end = fn_rva + 4096u;
+        }
+        chunks.push_back(FnChunk{fn_rva, leaf_end, true});
+    }
+
+    RecoverRvaJumpTables(pe, chunks, out_cases);
+    RecoverCmpSubSwitchTrees(pe, chunks, out_cases);
+
+    if (out_cases.empty()) return false;
+
+    std::sort(out_cases.begin(), out_cases.end(),
+              [](const SwitchCaseEntry& a, const SwitchCaseEntry& b) noexcept {
+                  if (a.case_value != b.case_value) return a.case_value < b.case_value;
+                  return a.target_rva < b.target_rva;
+              });
+    out_cases.erase(
+        std::unique(out_cases.begin(), out_cases.end(),
+                    [](const SwitchCaseEntry& a, const SwitchCaseEntry& b) noexcept {
+                        return a.case_value == b.case_value && a.target_rva == b.target_rva;
+                    }),
+        out_cases.end());
+    return !out_cases.empty();
+}
 
 bool OverrideTable::LoadFromFile(const wchar_t* json_path,
                                  const PeFingerprint& fp,
@@ -3082,7 +4211,6 @@ bool OverrideTable::ParseFromString(const char* json_text,
     uint32_t json_size_of_image = 0u;
     Sha256Digest parsed_sha{};
 
-    // Support Book 20 "profiles" array as well as flat single-profile objects.
     if (const JsonVal* profiles_jv = root.Find("profiles")) {
         if (profiles_jv->kind != JsonVal::Kind::Arr) return false;
         for (const auto& prof : profiles_jv->arr) {
@@ -3257,7 +4385,6 @@ bool OverrideTable::ParseFromString(const char* json_text,
         }
     }
 
-    // Compute deterministic sorted override_hash
     uint64_t h = Fnv1a64(&json_size_of_image, sizeof(json_size_of_image));
     h = Fnv1a64(parsed_sha.bytes, 32u, h);
 
@@ -3351,10 +4478,6 @@ bool OverrideTable::IsSubsystemForceDisabled(const char* name) const noexcept {
     }
     return false;
 }
-
-// ============================================================================
-// 10b. RvaDiskCache v4 (LoadWithAnchors / SaveWithAnchors, v3 untouched)
-// ============================================================================
 
 bool RvaDiskCache::LoadWithAnchors(const DiskCacheConfig& cfg,
                                    const PeFingerprint& fp,
