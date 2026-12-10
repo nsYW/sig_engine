@@ -1,0 +1,222 @@
+#pragma once
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include "sig_engine.h"
+#include "x64_len_dec.h"
+
+namespace sig_engine {
+
+struct BodyContractDigest {
+    uint64_t body_hash    = 0; // Normalized instruction-stream hash (CALL/JMP/RIP-rel masked)
+    uint64_t disp_hash    = 0; // Register-independent struct-displacement + constant contract hash
+    uint32_t bytes_hashed = 0;
+    uint32_t insn_count   = 0;
+    uint32_t disp_count   = 0;
+};
+
+struct BodyContractEntry {
+    const char* name;
+    uint16_t    max_bytes;   // Clamped function span to hash (0 = auto full .pdata span)
+    uint64_t    disp_hash_1; // Primary accepted struct-displacement contract hash
+    uint64_t    disp_hash_2; // Optional secondary accepted version hash (0 if unused)
+    uint64_t    body_hash_1; // Primary accepted full normalized body hash (for strict mode)
+    uint64_t    body_hash_2; // Optional secondary accepted body hash (0 if unused)
+};
+
+enum class BodyContractMode : uint8_t {
+    kDisabled       = 0,
+    kStructDispSafe = 1, // Default: verifies struct-displacement + loop-constant contract (survives regalloc/reloc)
+    kStrictBody     = 2  // Strict: requires both disp_hash and full normalized body_hash match
+};
+
+namespace detail {
+
+inline uint64_t Fnv1aMixByte(uint64_t h, uint8_t b) noexcept {
+    h ^= static_cast<uint64_t>(b);
+    h *= 1099511628211ULL;
+    return h;
+}
+
+inline uint64_t Fnv1aMixU32(uint64_t h, uint32_t v) noexcept {
+    h = Fnv1aMixByte(h, static_cast<uint8_t>(v & 0xFFu));
+    h = Fnv1aMixByte(h, static_cast<uint8_t>((v >> 8) & 0xFFu));
+    h = Fnv1aMixByte(h, static_cast<uint8_t>((v >> 16) & 0xFFu));
+    h = Fnv1aMixByte(h, static_cast<uint8_t>((v >> 24) & 0xFFu));
+    return h;
+}
+
+inline uint64_t FinalizeSplitMix64(uint64_t x) noexcept {
+    x ^= x >> 30;
+    x *= 0xBF58476D1CE4E5B9ULL;
+    x ^= x >> 27;
+    x *= 0x94D049BB133111EBULL;
+    x ^= x >> 31;
+    return x ? x : 1ULL;
+}
+
+// Detect whether the function prologue sets up RBP as a stack frame pointer
+// (mov rbp, rsp [48 8B EC / 48 89 E5] or lea rbp, [rsp+disp] [48 8D 6C 24 .. / 48 8D AC 24 ..]).
+inline bool PrologueUsesRbpFrame(const uint8_t* code, size_t len) noexcept {
+    const size_t lim = (len < 48u) ? len : 48u;
+    size_t pos = 0u;
+    while (pos < lim) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(code + pos, lim - pos);
+        if (ins.len == 0u || pos + ins.len > lim) break;
+        const uint8_t* p = code + pos;
+        if (ins.len == 3u && p[0] == 0x48u &&
+            ((p[1] == 0x8Bu && p[2] == 0xECu) || (p[1] == 0x89u && p[2] == 0xE5u))) {
+            return true;
+        }
+        if (ins.len >= 5u && p[0] == 0x48u && p[1] == 0x8Du &&
+            (p[2] == 0x6Cu || p[2] == 0xACu) && p[3] == 0x24u) {
+            return true;
+        }
+        pos += ins.len;
+    }
+    return false;
+}
+
+inline uint32_t ResolveFullFunctionSpan(const PeView& pe, uint32_t fn_rva, uint32_t max_bytes) noexcept {
+    if (!pe.valid || !pe.IsTextRva(fn_rva, 1u)) return 0u;
+    uint32_t b = 0u, e = 0u;
+    uint32_t span = 0u;
+    if (pe.LookupFunction(fn_rva, b, e) && b == fn_rva && e > fn_rva) {
+        uint32_t end_rva = e;
+        // Merge any contiguous split .pdata chunks whose primary_begin_rva == fn_rva.
+        const auto& fns = pe.pdata_fns;
+        auto it = std::lower_bound(
+            fns.begin(), fns.end(), fn_rva,
+            [](const RuntimeFn& r, uint32_t key) noexcept { return r.begin_rva < key; });
+        while (it != fns.end() && it->begin_rva <= end_rva + 16u) {
+            if (it->begin_rva == fn_rva || it->primary_begin_rva == fn_rva) {
+                if (it->end_rva > end_rva) end_rva = it->end_rva;
+            } else if (it->begin_rva > end_rva) {
+                break;
+            }
+            ++it;
+        }
+        span = end_rva - fn_rva;
+    } else {
+        // Fallback when not in .pdata: bounded by remaining .text span.
+        const uint32_t text_end = pe.text.va + pe.text.SpanSize();
+        span = (text_end > fn_rva) ? (text_end - fn_rva) : 0u;
+        if (span > 0x400u) span = 0x400u;
+    }
+    if (max_bytes != 0u && span > max_bytes) span = max_bytes;
+    if (span > 0x2000u) span = 0x2000u;
+    const uint32_t text_end = pe.text.va + pe.text.SpanSize();
+    if (fn_rva + span > text_end) span = (text_end > fn_rva) ? (text_end - fn_rva) : 0u;
+    return span;
+}
+
+} // namespace detail
+
+inline BodyContractDigest ComputeNormalizedBodyContract(const uint8_t* code,
+                                                        size_t len) noexcept {
+    BodyContractDigest out{};
+    if (!code || len == 0u) return out;
+
+    const bool rbp_is_frame = detail::PrologueUsesRbpFrame(code, len);
+    uint64_t bh = 14695981039346656037ULL;
+    uint64_t dh = 14695981039346656037ULL;
+
+    size_t pos = 0u;
+    while (pos < len) {
+        // Stop cleanly at inter-function INT3 padding once we have hashed instructions.
+        if (pos >= 8u && code[pos] == 0xCCu) break;
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(code + pos, len - pos);
+        if (ins.len == 0u || pos + ins.len > len) break;
+
+        uint8_t norm[16]{};
+        std::memcpy(norm, code + pos, ins.len);
+
+        // Mask relocatable targets (globals/strings via RIP-rel, CALL/JMP/Jcc rel32/rel8).
+        if (ins.has_rip_rel && ins.disp_size == 4u &&
+            static_cast<size_t>(ins.disp_off) + 4u <= ins.len) {
+            std::memset(norm + ins.disp_off, 0, 4u);
+        }
+        if ((ins.is_direct_call_rel32 || ins.is_direct_jmp_rel32 || ins.is_jcc_rel32) &&
+            ins.imm_size == 4u && static_cast<size_t>(ins.imm_off) + 4u <= ins.len) {
+            std::memset(norm + ins.imm_off, 0, 4u);
+        } else if (ins.is_rel8_branch && ins.imm_size == 1u &&
+                   static_cast<size_t>(ins.imm_off) + 1u <= ins.len) {
+            norm[ins.imm_off] = 0u;
+        }
+
+        for (uint8_t i = 0; i < ins.len; ++i) {
+            bh = detail::Fnv1aMixByte(bh, norm[i]);
+        }
+
+        // Struct-displacement & loop-constant contract (register-independent):
+        // Record every non-RIP, non-RSP (and non-frame-RBP) positive memory displacement.
+        if (!ins.has_rip_rel && ins.disp_size > 0u && ins.disp32 > 0) {
+            const bool is_stack_base = (ins.base_reg == 4u) || (rbp_is_frame && ins.base_reg == 5u);
+            if (!is_stack_base && ins.base_reg != 0xFFu) {
+                dh = detail::Fnv1aMixU32(dh, static_cast<uint32_t>(ins.disp32));
+                ++out.disp_count;
+            }
+        }
+        // Also fold non-branch CMP / IMUL / loop-bound immediates (catches e.g. 78->79 stat count shifts).
+        if (!ins.is_branch_or_call && ins.imm_size >= 1u && ins.imm_size <= 4u &&
+            static_cast<size_t>(ins.imm_off) + ins.imm_size <= ins.len) {
+            const uint8_t op = code[pos + ins.opcode_off];
+            // 0x80/0x81/0x83 (ADD/SUB/CMP/AND/OR/XOR r/m, imm), 0x3C/0x3D (CMP al/eax, imm),
+            // 0x69/0x6B (IMUL), 0xC6/0xC7 (MOV r/m, imm)
+            if (op == 0x80u || op == 0x81u || op == 0x83u || op == 0x3Cu || op == 0x3Du ||
+                op == 0x69u || op == 0x6Bu) {
+                uint32_t imm_val = 0u;
+                std::memcpy(&imm_val, code + pos + ins.imm_off, ins.imm_size);
+                if (imm_val >= 0x10u && imm_val <= 0x4000u) {
+                    dh = detail::Fnv1aMixU32(dh, 0x80000000u | imm_val);
+                    ++out.disp_count;
+                }
+            }
+        }
+
+        ++out.insn_count;
+        pos += ins.len;
+    }
+
+    out.bytes_hashed = static_cast<uint32_t>(pos);
+    out.body_hash = (out.insn_count > 0u) ? detail::FinalizeSplitMix64(bh) : 0ULL;
+    out.disp_hash = (out.insn_count > 0u) ? detail::FinalizeSplitMix64(dh ^ (static_cast<uint64_t>(out.disp_count) << 32)) : 0ULL;
+    return out;
+}
+
+inline BodyContractDigest ComputeFunctionBodyContract(const PeView& pe,
+                                                      uint32_t fn_rva,
+                                                      uint32_t max_bytes = 0u) noexcept {
+    const uint32_t span = detail::ResolveFullFunctionSpan(pe, fn_rva, max_bytes);
+    if (span == 0u) return BodyContractDigest{};
+    const uint8_t* ptr = pe.RvaToPtr(fn_rva, span);
+    if (!ptr) return BodyContractDigest{};
+    return ComputeNormalizedBodyContract(ptr, span);
+}
+
+inline bool VerifyBodyContract(const PeView& pe,
+                               uint32_t fn_rva,
+                               const BodyContractEntry& spec,
+                               BodyContractMode mode = BodyContractMode::kStructDispSafe,
+                               BodyContractDigest* out_actual = nullptr) noexcept {
+    if (mode == BodyContractMode::kDisabled) return true;
+    if (!fn_rva || (spec.disp_hash_1 == 0ULL && spec.body_hash_1 == 0ULL)) return true;
+
+    const BodyContractDigest actual = ComputeFunctionBodyContract(pe, fn_rva, spec.max_bytes);
+    if (out_actual) *out_actual = actual;
+    if (actual.insn_count == 0u) return false;
+
+    const bool disp_ok = (spec.disp_hash_1 == 0ULL) ||
+                         (actual.disp_hash == spec.disp_hash_1) ||
+                         (spec.disp_hash_2 != 0ULL && actual.disp_hash == spec.disp_hash_2);
+    if (mode == BodyContractMode::kStructDispSafe) {
+        return disp_ok;
+    }
+    const bool body_ok = (spec.body_hash_1 == 0ULL) ||
+                         (actual.body_hash == spec.body_hash_1) ||
+                         (spec.body_hash_2 != 0ULL && actual.body_hash == spec.body_hash_2);
+    return disp_ok && body_ok;
+}
+
+} // namespace sig_engine
