@@ -138,8 +138,13 @@ inline BodyContractDigest ComputeNormalizedBodyContract(const uint8_t* code,
 
     size_t pos = 0u;
     while (pos < len) {
-        // Stop cleanly at inter-function INT3 padding once we have hashed instructions.
-        if (pos >= 8u && code[pos] == 0xCCu) break;
+        // Never break on a single 0xCC (__debugbreak() inside Paradox asserts)!
+        // Only stop on 4+ consecutive INT3 padding bytes if hashing an unbounded non-.pdata span.
+        if (pos >= 8u && pos + 3u < len &&
+            code[pos] == 0xCCu && code[pos + 1u] == 0xCCu &&
+            code[pos + 2u] == 0xCCu && code[pos + 3u] == 0xCCu) {
+            break;
+        }
         const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(code + pos, len - pos);
         if (ins.len == 0u || pos + ins.len > len) break;
 
