@@ -84,18 +84,32 @@ inline uint32_t ResolveFullFunctionSpan(const PeView& pe, uint32_t fn_rva, uint3
     uint32_t span = 0u;
     if (pe.LookupFunction(fn_rva, b, e) && b == fn_rva && e > fn_rva) {
         uint32_t end_rva = e;
-        // Merge any contiguous split .pdata chunks whose primary_begin_rva == fn_rva.
+        // Merge contiguous split .pdata chunks (both UNW_FLAG_CHAININFO and MSVC shrink-wrapped
+        // back-to-back chunks where next.begin_rva == end_rva with no INT3 padding between them).
         const auto& fns = pe.pdata_fns;
         auto it = std::lower_bound(
             fns.begin(), fns.end(), fn_rva,
             [](const RuntimeFn& r, uint32_t key) noexcept { return r.begin_rva < key; });
-        while (it != fns.end() && it->begin_rva <= end_rva + 16u) {
-            if (it->begin_rva == fn_rva || it->primary_begin_rva == fn_rva) {
+        while (it != fns.end()) {
+            const bool is_same_primary = (it->begin_rva == fn_rva || it->primary_begin_rva == fn_rva);
+            bool is_contiguous_split = false;
+            if (!is_same_primary && it->begin_rva == end_rva && end_rva > fn_rva) {
+                const uint8_t* prev_b = pe.RvaToPtr(end_rva - 1u, 1u);
+                const uint8_t* cur_b  = pe.RvaToPtr(it->begin_rva, 1u);
+                // Independent MSVC functions end with RET(C3)/JMP + INT3(CC) padding and align to 16B;
+                // shrink-wrapped continuation chunks abut directly at end_rva without INT3 padding.
+                if (prev_b && cur_b && *prev_b != 0xCCu && *cur_b != 0xCCu) {
+                    is_contiguous_split = true;
+                }
+            }
+            if (is_same_primary || is_contiguous_split) {
                 if (it->end_rva > end_rva) end_rva = it->end_rva;
+                ++it;
             } else if (it->begin_rva > end_rva) {
                 break;
+            } else {
+                ++it;
             }
-            ++it;
         }
         span = end_rva - fn_rva;
     } else {
