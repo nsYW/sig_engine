@@ -276,4 +276,4 @@ struct ParallelRawAobCache {
     }
 };
 
-} // namespace sig_engine
+}

@@ -15,7 +15,6 @@
 namespace sig_engine {
 namespace detail {
 
-// POD-only SEH helper (no C++ objects with destructors allowed in __try).
 inline bool SafeCopyBytesPod(uintptr_t src, void* dst, size_t len) noexcept {
     if (!src || !dst || len == 0u) return false;
     __try {
@@ -46,5 +45,5 @@ inline unsigned CalcWorkerCount(const PeView& pe, size_t max_chunks, unsigned ma
     return (hw == 0u) ? 1u : hw;
 }
 
-} // namespace detail
-} // namespace sig_engine
+}
+}

@@ -166,7 +166,7 @@ struct DecodedX64Ex {
     uint8_t rm_field  = 0;    // 0..15 (includes REX.B)
     uint8_t modrm_reg = 0;    // raw 0..7 (opcode extension)
     uint8_t vex_pp    = 0;    // 0=none, 1=66, 2=F3, 3=F2
-    uint8_t vex_vvvv  = 0xFF; // 0..15 decoded from VEX/EVEX ~vvvv
+    uint8_t vex_vvvv  = 0xFF;
     bool    has_66    = false;
     bool    has_f2    = false;
     bool    has_f3    = false;
@@ -2881,7 +2881,7 @@ AffineSliceResult BoundedAffineSlicer::SliceAt(const PeView& pe, const AffineSli
         uint32_t     rva           = 0u;
         uint32_t     branch_target = 0u;
         uint8_t      chunk_idx     = 0u;
-        uint8_t      term_kind     = 0u; // 0=normal, 1=jcc, 2=jmp, 3=switch_jmp, 4=term_no_succ
+        uint8_t      term_kind     = 0u;
         DecodedX64Ex ex{};
     };
 

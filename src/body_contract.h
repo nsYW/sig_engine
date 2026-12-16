@@ -373,8 +373,8 @@ struct BodyContractDumpRow {
     uint16_t    max_bytes    = 0u;
     uint64_t    prev_disp_h1 = 0ULL;    // Previous primary disp_hash (preserved as disp_hash_2 if distinct)
     uint64_t    prev_body_h1 = 0ULL;    // Previous primary body_hash (preserved as body_hash_2 if distinct)
-    uint64_t    prev_disp_h2 = 0ULL;    // Previous secondary disp_hash (preserved when prev_disp_h1 matches current)
-    uint64_t    prev_body_h2 = 0ULL;    // Previous secondary body_hash (preserved when prev_body_h1 matches current)
+    uint64_t    prev_disp_h2 = 0ULL;
+    uint64_t    prev_body_h2 = 0ULL;
 };
 
 struct BodyContractDumpOptions {
