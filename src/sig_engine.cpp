@@ -4,6 +4,7 @@
 #endif
 #include <windows.h>
 #include "sig_engine.h"
+#include "sig_internal.h"
 #include "x64_len_dec.h"
 #include <algorithm>
 #include <array>
@@ -61,32 +62,10 @@ constexpr std::array<uint8_t, 256> MakeMap0ModrmImmMask() noexcept {
 
 constexpr std::array<uint8_t, 256> kMap0ModrmImmMask = MakeMap0ModrmImmMask();
 
-inline unsigned CalcWorkerCount(const PeView& pe, size_t max_chunks) noexcept {
-    if (!pe.allow_parallel) return 1u;
-    unsigned hw = std::thread::hardware_concurrency();
-    if (hw == 0u) hw = 4u;
-    if (hw > 16u) hw = 16u;
-    if (max_chunks < static_cast<size_t>(hw)) {
-        hw = static_cast<unsigned>(max_chunks);
-    }
-    return (hw == 0u) ? 1u : hw;
-}
-
 inline bool IsSpecialNonDataSection(const char* name) noexcept {
     return std::strcmp(name, ".pdata") == 0 ||
            std::strcmp(name, ".rsrc") == 0 ||
            std::strcmp(name, ".reloc") == 0;
-}
-
-// Isolated POD SEH helper - no C++ objects with destructors allowed in SEH functions.
-bool SafeCopyBytes(uintptr_t src, void* dst, size_t len) {
-    if (!src || !dst || len == 0) return false;
-    __try {
-        std::memcpy(dst, reinterpret_cast<const void*>(src), len);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
 }
 
 bool SafeProbeHeaders(uintptr_t base,
@@ -171,7 +150,7 @@ bool SafeReadBoundedStrEq(const PeView& pe,
             return false;
         }
     }
-    if (!SafeCopyBytes(reinterpret_cast<uintptr_t>(ptr), buf, tlen + 1u)) return false;
+    if (!detail::SafeCopyBytesPod(reinterpret_cast<uintptr_t>(ptr), buf, tlen + 1u)) return false;
     if (buf[tlen] != 0u) return false;
     if (!case_insensitive) {
         return std::memcmp(buf, target, tlen) == 0;
@@ -602,15 +581,6 @@ const uint8_t* RefineSuffixStart(const uint8_t* rdata_ptr,
     return p;
 }
 
-inline uint32_t HashU32(uint32_t x) noexcept {
-    x ^= x >> 16;
-    x *= 0x85EBCA6Bu;
-    x ^= x >> 13;
-    x *= 0xC2B2AE35u;
-    x ^= x >> 16;
-    return x;
-}
-
 inline bool MatchesCandidateInsn(const uint8_t* t_ptr,
                                  uint32_t t_va,
                                  uint32_t insn_off,
@@ -915,7 +885,7 @@ bool PeView::InitFromMappedImage(uintptr_t module_base, bool is_live_relocated) 
     allow_parallel = !is_live_relocated;
 
     std::vector<IMAGE_SECTION_HEADER> secs(num_secs);
-    if (!SafeCopyBytes(module_base + sec_offset, secs.data(), num_secs * sizeof(IMAGE_SECTION_HEADER))) {
+    if (!detail::SafeCopyBytesPod(module_base + sec_offset, secs.data(), num_secs * sizeof(IMAGE_SECTION_HEADER))) {
         return false;
     }
 
@@ -1158,11 +1128,11 @@ bool PeView::InitFromMappedImage(uintptr_t module_base, bool is_live_relocated) 
             const size_t rem = max_entries - base_i;
             const size_t batch_n = (rem < kPdataBatchEntries) ? rem : kPdataBatchEntries;
             const uintptr_t batch_src = reinterpret_cast<uintptr_t>(pdata.ptr + base_i * 12u);
-            if (!SafeCopyBytes(batch_src, pdata_batch.data(), batch_n * 12u)) {
+            if (!detail::SafeCopyBytesPod(batch_src, pdata_batch.data(), batch_n * 12u)) {
                 // Fall back to per-entry SEH copy up to the first inaccessible page.
                 for (size_t j = 0; j < batch_n; ++j) {
                     uint32_t entry[3]{};
-                    if (!SafeCopyBytes(batch_src + j * 12u, entry, sizeof(entry))) {
+                    if (!detail::SafeCopyBytesPod(batch_src + j * 12u, entry, sizeof(entry))) {
                         pdata_done = true;
                         break;
                     }
@@ -1310,7 +1280,7 @@ uint32_t PeView::ResolveIatSlot(const char* dll_name_ci, const char* func_name) 
         if (rva64 + 8ULL > static_cast<uint64_t>(size_of_image)) return false;
         const uint8_t* p = RvaToPtr(static_cast<uint32_t>(rva64), 8u);
         if (!p) return false;
-        return SafeCopyBytes(reinterpret_cast<uintptr_t>(p), &out_val, sizeof(out_val));
+        return detail::SafeCopyBytesPod(reinterpret_cast<uintptr_t>(p), &out_val, sizeof(out_val));
     };
 
     if (import_dir_rva != 0u && import_dir_rva < size_of_image) {
@@ -1322,7 +1292,7 @@ uint32_t PeView::ResolveIatSlot(const char* dll_name_ci, const char* func_name) 
             if (!desc_ptr) break;
 
             IMAGE_IMPORT_DESCRIPTOR desc{};
-            if (!SafeCopyBytes(reinterpret_cast<uintptr_t>(desc_ptr), &desc, sizeof(desc))) break;
+            if (!detail::SafeCopyBytesPod(reinterpret_cast<uintptr_t>(desc_ptr), &desc, sizeof(desc))) break;
             if (desc.Name == 0u && desc.FirstThunk == 0u) break;
             if (desc.Name == 0u || !SafeReadBoundedStrEq(*this, desc.Name, dll_name_ci, true)) continue;
 
@@ -1386,7 +1356,7 @@ uint32_t PeView::ResolveIatSlot(const char* dll_name_ci, const char* func_name) 
             if (!desc_ptr) break;
 
             DelayImportDescRaw desc{};
-            if (!SafeCopyBytes(reinterpret_cast<uintptr_t>(desc_ptr), &desc, sizeof(desc))) break;
+            if (!detail::SafeCopyBytesPod(reinterpret_cast<uintptr_t>(desc_ptr), &desc, sizeof(desc))) break;
             if (desc.dll_name == 0u && desc.iat == 0u) break;
 
             const bool rva_based = (desc.grAttrs & 1u) != 0u;
@@ -1620,7 +1590,7 @@ void ScanPatternsTextImpl(const PeView& pe,
     if (bucketed_count > 0 && t_len >= 2u) {
         static constexpr uint32_t kChunkSize = 4u * 1024u * 1024u;
         const size_t num_chunks = (static_cast<size_t>(t_len) + kChunkSize - 1u) / kChunkSize;
-        const unsigned num_threads = (num_chunks > 1u) ? CalcWorkerCount(pe, num_chunks) : 1u;
+        const unsigned num_threads = (num_chunks > 1u) ? detail::CalcWorkerCount(pe, num_chunks) : 1u;
 
         std::vector<std::vector<std::pair<uint32_t, uint32_t>>> chunk_hits(num_chunks);
         std::atomic<size_t> next_chunk{0};
@@ -1842,7 +1812,7 @@ size_t MultiAobScanner::ScanEntryPatterns(const PeView& pe, std::vector<AobHitLi
     const size_t fn_count = pe.pdata_fns.size();
     unsigned num_threads = 1u;
     if (fn_count >= 4096u && pat_count >= 8u) {
-        num_threads = CalcWorkerCount(pe, 8u);
+        num_threads = detail::CalcWorkerCount(pe, 8u);
     }
 
     if (num_threads <= 1u) {
@@ -2453,7 +2423,7 @@ bool BuildUnifiedCodeIndex(PeView& pe, bool allow_parallel) {
     const size_t num_chunks = chunks.size();
     unsigned num_threads = 1u;
     if (use_parallel && num_chunks > 1u) {
-        num_threads = CalcWorkerCount(pe, num_chunks);
+        num_threads = detail::CalcWorkerCount(pe, num_chunks);
     }
 
     struct ChunkTables {
@@ -2619,7 +2589,7 @@ bool BuildUnifiedCodeIndex(PeView& pe, bool allow_parallel) {
         t.call_edges.shrink_to_fit();
     }
 
-    const unsigned sort_threads = use_parallel ? CalcWorkerCount(pe, 8u) : 1u;
+    const unsigned sort_threads = use_parallel ? detail::CalcWorkerCount(pe, 8u) : 1u;
 
     ParallelSortVector(
         idx->rip_xrefs,
@@ -2867,7 +2837,7 @@ void BatchFindRipXrefs(const PeView& pe,
             if (r > max_data) max_data = r;
         }
 
-        const uint32_t h = HashU32(r);
+        const uint32_t h = detail::HashU32Mix(r);
         const uint32_t b1 = h & 0x7FFFFu;
         const uint32_t b2 = ((h * 0x9E3779B1u) >> 13) & 0x7FFFFu;
         bloom[b1 >> 6] |= (1ULL << (b1 & 63u));
@@ -2893,7 +2863,7 @@ void BatchFindRipXrefs(const PeView& pe,
     const uint64_t* const bloom_ptr = bloom.data();
     const TargetSlot* const tbl_ptr = tbl.data();
     auto lookup_target = [bloom_ptr, tbl_ptr, tbl_mask](uint32_t r) noexcept -> uint32_t {
-        const uint32_t h = HashU32(r);
+        const uint32_t h = detail::HashU32Mix(r);
         const uint32_t b1 = h & 0x7FFFFu;
         if ((bloom_ptr[b1 >> 6] & (1ULL << (b1 & 63u))) == 0ULL) return kNil;
         const uint32_t b2 = ((h * 0x9E3779B1u) >> 13) & 0x7FFFFu;
@@ -2919,7 +2889,7 @@ void BatchFindRipXrefs(const PeView& pe,
 
         static constexpr uint32_t kChunkSize = 512u * 1024u;
         const size_t num_chunks = (static_cast<size_t>(scan_limit) + kChunkSize - 1u) / kChunkSize;
-        const unsigned num_threads = (num_chunks > 1u) ? CalcWorkerCount(pe, num_chunks) : 1u;
+        const unsigned num_threads = (num_chunks > 1u) ? detail::CalcWorkerCount(pe, num_chunks) : 1u;
 
         std::vector<std::vector<std::pair<uint32_t, RipXrefHit>>> chunk_hits(num_chunks);
         std::atomic<size_t> next_chunk{0};
@@ -3467,7 +3437,7 @@ void BatchByteAnchorScan(const PeView& pe,
     if (bucketed_count > 0u) {
         static constexpr uint32_t kChunkSize = 4u * 1024u * 1024u;
         const size_t num_chunks = (static_cast<size_t>(text_sz) + kChunkSize - 1u) / kChunkSize;
-        const unsigned num_threads = (num_chunks > 1u) ? CalcWorkerCount(pe, num_chunks) : 1u;
+        const unsigned num_threads = (num_chunks > 1u) ? detail::CalcWorkerCount(pe, num_chunks) : 1u;
 
         std::vector<std::vector<std::pair<uint32_t, uint32_t>>> chunk_hits(num_chunks);
         std::atomic<size_t> next_chunk{0u};
@@ -3635,7 +3605,7 @@ uint32_t ResolveRootFunctionRva(const PeView& pe, uint32_t any_rva) noexcept {
         while (lo < hi) {
             const size_t mid = lo + (hi - lo) / 2u;
             uint32_t b = 0u;
-            if (!SafeCopyBytes(reinterpret_cast<uintptr_t>(pdata + mid * 12u), &b, sizeof(b))) {
+            if (!detail::SafeCopyBytesPod(reinterpret_cast<uintptr_t>(pdata + mid * 12u), &b, sizeof(b))) {
                 return 0u;
             }
             if (b != 0u && b < fn_begin) lo = mid + 1u;
@@ -3643,7 +3613,7 @@ uint32_t ResolveRootFunctionRva(const PeView& pe, uint32_t any_rva) noexcept {
         }
         if (lo < n) {
             uint32_t rf[3]{};
-            if (SafeCopyBytes(reinterpret_cast<uintptr_t>(pdata + lo * 12u), rf, sizeof(rf)) &&
+            if (detail::SafeCopyBytesPod(reinterpret_cast<uintptr_t>(pdata + lo * 12u), rf, sizeof(rf)) &&
                 rf[0] == fn_begin) {
                 return rf[2];
             }
@@ -3659,7 +3629,7 @@ uint32_t ResolveRootFunctionRva(const PeView& pe, uint32_t any_rva) noexcept {
             const uint8_t* rf_ptr = pe.RvaToPtr(rf_rva, 12u);
             if (!rf_ptr) break;
             uint32_t rf[3]{};
-            if (!SafeCopyBytes(reinterpret_cast<uintptr_t>(rf_ptr), rf, sizeof(rf))) break;
+            if (!detail::SafeCopyBytesPod(reinterpret_cast<uintptr_t>(rf_ptr), rf, sizeof(rf))) break;
             const uint32_t cb = rf[0];
             const uint32_t ce = rf[1];
             const uint32_t cu = rf[2];
@@ -3671,7 +3641,7 @@ uint32_t ResolveRootFunctionRva(const PeView& pe, uint32_t any_rva) noexcept {
         const uint8_t* ui_ptr = pe.RvaToPtr(cur_unwind, 4u);
         if (!ui_ptr) break;
         uint8_t ui[4]{};
-        if (!SafeCopyBytes(reinterpret_cast<uintptr_t>(ui_ptr), ui, sizeof(ui))) break;
+        if (!detail::SafeCopyBytesPod(reinterpret_cast<uintptr_t>(ui_ptr), ui, sizeof(ui))) break;
         const uint8_t version = static_cast<uint8_t>(ui[0] & 0x07u);
         const uint8_t flags = static_cast<uint8_t>((ui[0] >> 3) & 0x1Fu);
         if (version != 1u && version != 2u) break;
@@ -3684,7 +3654,7 @@ uint32_t ResolveRootFunctionRva(const PeView& pe, uint32_t any_rva) noexcept {
         const uint8_t* rf_ptr = pe.RvaToPtr(rf_rva, 12u);
         if (!rf_ptr) break;
         uint32_t rf[3]{};
-        if (!SafeCopyBytes(reinterpret_cast<uintptr_t>(rf_ptr), rf, sizeof(rf))) break;
+        if (!detail::SafeCopyBytesPod(reinterpret_cast<uintptr_t>(rf_ptr), rf, sizeof(rf))) break;
         const uint32_t cb = rf[0];
         const uint32_t ce = rf[1];
         const uint32_t cu = rf[2];
@@ -3811,7 +3781,7 @@ uint32_t DecodeRel32Target(const PeView& pe,
     if (!p) return 0u;
 
     int32_t rel = 0;
-    if (!SafeCopyBytes(reinterpret_cast<uintptr_t>(p + disp_off), &rel, sizeof(rel))) {
+    if (!detail::SafeCopyBytesPod(reinterpret_cast<uintptr_t>(p + disp_off), &rel, sizeof(rel))) {
         return 0u;
     }
 
@@ -3863,7 +3833,7 @@ uint8_t ComputeSafeHookLen(const PeView& pe,
     if (!p) return 0u;
 
     uint8_t buf[24]{};
-    if (!SafeCopyBytes(reinterpret_cast<uintptr_t>(p), buf, probe_len)) {
+    if (!detail::SafeCopyBytesPod(reinterpret_cast<uintptr_t>(p), buf, probe_len)) {
         return 0u;
     }
 
@@ -3872,4 +3842,339 @@ uint8_t ComputeSafeHookLen(const PeView& pe,
     return static_cast<uint8_t>(n);
 }
 
+uint32_t FastFindUniqueRaw(const PeView& pe,
+                           const uint8_t* pat,
+                           const uint8_t* mask,
+                           size_t len,
+                           bool allow_auto_wildcard,
+                           uint32_t* out_aw_rescued) {
+    if (!pe.text.ptr || !pat || len == 0u) return 0u;
+    const uint8_t* const text = pe.text.ptr;
+    const uint32_t tv = pe.text.va;
+    const uint32_t ts = pe.text.SpanSize();
+    if (len > ts) return 0u;
+
+    size_t best_off = 0u;
+    uint32_t best_score = 0u;
+    bool has_anchor = false;
+    for (size_t j = 0u; j < len; ++j) {
+        if (mask && mask[j] == 0u) continue;
+        const uint32_t sc = PickByteRarityScore(pat[j]);
+        if (!has_anchor || sc > best_score) {
+            best_score = sc;
+            best_off = j;
+            has_anchor = true;
+        }
+    }
+    if (!has_anchor) return 0u;
+
+    const uint8_t anchor = pat[best_off];
+    const uint32_t max_start = ts - static_cast<uint32_t>(len);
+    const size_t chunk_sz = 1024u * 1024u;
+    const size_t num_chunks = (static_cast<size_t>(max_start) + chunk_sz) / chunk_sz;
+    const unsigned nthreads = detail::CalcWorkerCount(pe, num_chunks, 8u);
+
+    auto scan_range = [&](uint32_t beg_start, uint32_t end_start_incl, uint32_t& out_first, uint32_t& out_cnt) {
+        out_first = 0u;
+        out_cnt = 0u;
+        if (beg_start > end_start_incl) return;
+        const uint8_t* cur = text + beg_start + best_off;
+        const uint8_t* const end_ptr = text + end_start_incl + best_off + 1u;
+        while (cur < end_ptr) {
+            const auto* hit = static_cast<const uint8_t*>(
+                std::memchr(cur, anchor, static_cast<size_t>(end_ptr - cur)));
+            if (!hit) break;
+            const uint32_t s = static_cast<uint32_t>((hit - text) - static_cast<ptrdiff_t>(best_off));
+            bool ok = true;
+            if (!mask) {
+                ok = (std::memcmp(text + s, pat, len) == 0);
+            } else {
+                for (size_t j = 0u; j < len; ++j) {
+                    if (mask[j] && text[s + j] != pat[j]) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if (ok) {
+                if (out_cnt == 0u) out_first = tv + s;
+                ++out_cnt;
+                if (out_cnt > 1u) return;
+            }
+            cur = hit + 1u;
+        }
+    };
+
+    uint32_t tot = 0u;
+    uint32_t ans = 0u;
+    if (nthreads <= 1u) {
+        scan_range(0u, max_start, ans, tot);
+    } else {
+        std::vector<uint32_t> firsts(nthreads, 0u);
+        std::vector<uint32_t> cnts(nthreads, 0u);
+        std::vector<std::thread> workers;
+        workers.reserve(nthreads - 1u);
+        const uint64_t total_starts = static_cast<uint64_t>(max_start) + 1u;
+        for (unsigned t = 1u; t < nthreads; ++t) {
+            const uint32_t b = static_cast<uint32_t>((total_starts * t) / nthreads);
+            const uint32_t e = static_cast<uint32_t>((total_starts * (t + 1u)) / nthreads);
+            workers.emplace_back([&, t, b, e]() {
+                if (b < e) scan_range(b, e - 1u, firsts[t], cnts[t]);
+            });
+        }
+        const uint32_t e0 = static_cast<uint32_t>(total_starts / nthreads);
+        if (e0 > 0u) scan_range(0u, e0 - 1u, firsts[0], cnts[0]);
+        for (auto& w : workers) {
+            if (w.joinable()) w.join();
+        }
+        for (unsigned t = 0u; t < nthreads; ++t) {
+            tot += cnts[t];
+            if (cnts[t] > 0u && ans == 0u) ans = firsts[t];
+        }
+    }
+
+    if (tot == 1u) return ans;
+    if (tot == 0u && allow_auto_wildcard) {
+        bool used_fb = false;
+        const uint32_t rescued = FindUniqueAutoWildcard(
+            pe, pat, len, mask, &used_fb, AutoWildcardScanMode::TextExactRva);
+        if (rescued != 0u && used_fb && out_aw_rescued) {
+            ++(*out_aw_rescued);
+        }
+        return rescued;
+    }
+    return 0u;
 }
+
+void ParallelRawAobCache::Add(const uint8_t* pat, const uint8_t* mask, size_t len, bool collect_all) {
+    if (!pat || len == 0u || len > 0xFFFFu) return;
+    const uint64_t h = ComputeHash(pat, mask, len);
+    auto& bucket = by_hash[h];
+    for (uint32_t idx : bucket) {
+        if (EntryMatches(entries[idx], pat, mask, len)) {
+            if (collect_all) entries[idx].collect_all = true;
+            return;
+        }
+    }
+    Entry e{};
+    e.hash_key    = h;
+    e.len         = static_cast<uint16_t>(len);
+    e.data_off    = static_cast<uint32_t>(arena.size());
+    e.collect_all = collect_all;
+    arena.insert(arena.end(), pat, pat + len);
+    if (mask) {
+        e.mask_off = static_cast<uint32_t>(arena.size());
+        arena.reserve(arena.size() + len);
+        for (size_t i = 0u; i < len; ++i) {
+            arena.push_back(mask[i] ? 1u : 0u);
+        }
+    }
+    uint16_t best_off = 0u;
+    uint32_t best_sc  = 0u;
+    bool found_pair   = false;
+    for (uint16_t i = 0u; i + 1u < e.len; ++i) {
+        if (mask && (mask[i] == 0u || mask[i + 1u] == 0u)) continue;
+        const uint32_t sc = PickByteRarityScore(pat[i]) + PickByteRarityScore(pat[i + 1u]) +
+                            ((pat[i] != pat[i + 1u]) ? 2u : 0u);
+        if (!found_pair || sc > best_sc) {
+            best_sc = sc;
+            best_off = i;
+            found_pair = true;
+        }
+    }
+    e.anchor_off = found_pair ? best_off : 0xFFFFu;
+    const uint32_t idx = static_cast<uint32_t>(entries.size());
+    entries.push_back(e);
+    bucket.push_back(idx);
+}
+
+void ParallelRawAobCache::ScanParallel(const PeView& pe) {
+    auto_wildcard_rescued = 0u;
+    for (Entry& e : entries) {
+        e.hit_count = 0u;
+        e.first_rva = 0u;
+        e.all_rvas.clear();
+    }
+    if (!pe.text.ptr || entries.empty()) return;
+    const uint8_t* const text = pe.text.ptr;
+    const uint32_t tv = pe.text.va;
+    const uint32_t ts = pe.text.SpanSize();
+    if (ts < 2u) return;
+
+    const size_t n = entries.size();
+    std::vector<uint32_t> head(65536u, kNil);
+    std::vector<uint32_t> next(n, kNil);
+    std::vector<uint32_t> fallback;
+
+    for (uint32_t i = 0u; i < static_cast<uint32_t>(n); ++i) {
+        const Entry& e = entries[i];
+        if (e.anchor_off != 0xFFFFu && e.len >= 2u) {
+            const uint8_t* pb = arena.data() + e.data_off;
+            const uint16_t key = static_cast<uint16_t>(pb[e.anchor_off]) |
+                                 (static_cast<uint16_t>(pb[e.anchor_off + 1u]) << 8u);
+            next[i] = head[key];
+            head[key] = i;
+        } else {
+            fallback.push_back(i);
+        }
+    }
+
+    static constexpr uint32_t kChunkBytes = 1024u * 1024u;
+    const size_t num_chunks = (static_cast<size_t>(ts - 1u) + kChunkBytes - 1u) / kChunkBytes;
+    const unsigned nthreads = detail::CalcWorkerCount(pe, num_chunks, 8u);
+
+    struct Hit { uint32_t idx; uint32_t rva; };
+    std::vector<std::vector<Hit>> chunk_hits(num_chunks);
+    std::atomic<size_t> next_chunk{0u};
+
+    auto worker = [&]() {
+        const uint8_t* const adata = arena.data();
+        for (;;) {
+            const size_t c = next_chunk.fetch_add(1u, std::memory_order_relaxed);
+            if (c >= num_chunks) break;
+            const uint32_t c_beg = static_cast<uint32_t>(c * kChunkBytes);
+            uint32_t c_end = c_beg + kChunkBytes;
+            if (c_end > ts - 1u) c_end = ts - 1u;
+
+            auto& out_h = chunk_hits[c];
+            for (uint32_t pos = c_beg; pos < c_end; ++pos) {
+                const uint16_t key = static_cast<uint16_t>(text[pos]) |
+                                     (static_cast<uint16_t>(text[pos + 1u]) << 8u);
+                uint32_t idx = head[key];
+                if (idx == kNil) continue;
+                for (; idx != kNil; idx = next[idx]) {
+                    const Entry& e = entries[idx];
+                    if (pos < e.anchor_off) continue;
+                    const uint32_t start = pos - e.anchor_off;
+                    if (start + e.len > ts) continue;
+                    const uint8_t* pb = adata + e.data_off;
+                    if (e.mask_off == kUnmasked) {
+                        if (std::memcmp(text + start, pb, e.len) != 0) continue;
+                    } else {
+                        const uint8_t* pm = adata + e.mask_off;
+                        bool ok = true;
+                        for (uint16_t j = 0u; j < e.len; ++j) {
+                            if (pm[j] && text[start + j] != pb[j]) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (!ok) continue;
+                    }
+                    out_h.push_back(Hit{idx, tv + start});
+                }
+            }
+        }
+    };
+
+    if (nthreads <= 1u) {
+        worker();
+    } else {
+        std::vector<std::thread> threads;
+        threads.reserve(nthreads - 1u);
+        for (unsigned t = 1u; t < nthreads; ++t) {
+            threads.emplace_back(worker);
+        }
+        worker();
+        for (auto& th : threads) {
+            if (th.joinable()) th.join();
+        }
+    }
+
+    for (size_t c = 0u; c < num_chunks; ++c) {
+        for (const Hit& h : chunk_hits[c]) {
+            Entry& e = entries[h.idx];
+            if (e.hit_count == 0u) e.first_rva = h.rva;
+            ++e.hit_count;
+            if (e.collect_all && e.all_rvas.size() < max_collect_all) {
+                e.all_rvas.push_back(h.rva);
+            }
+        }
+    }
+    for (uint32_t idx : fallback) {
+        Entry& e = entries[idx];
+        const uint8_t* pb = arena.data() + e.data_off;
+        const uint8_t* pm = (e.mask_off == kUnmasked) ? nullptr : (arena.data() + e.mask_off);
+        if (e.collect_all) {
+            FastForEachRaw(pe, pb, pm, e.len, [&](uint32_t off) {
+                const uint32_t rva = tv + off;
+                if (e.hit_count == 0u) e.first_rva = rva;
+                ++e.hit_count;
+                if (e.all_rvas.size() < max_collect_all) e.all_rvas.push_back(rva);
+                return true;
+            });
+        } else {
+            const uint32_t r = FastFindUniqueRaw(pe, pb, pm, e.len, false);
+            if (r != 0u) {
+                e.first_rva = r;
+                e.hit_count = 1u;
+            }
+        }
+    }
+
+    std::vector<AutoWildcardBatchItem> items;
+    std::vector<size_t> item_to_entry;
+    for (size_t i = 0u; i < entries.size(); ++i) {
+        const Entry& e = entries[i];
+        if (e.hit_count != 0u || e.len == 0u) continue;
+        if (e.collect_all && !rescue_collect_all) continue;
+        AutoWildcardBatchItem it{};
+        it.pat           = arena.data() + e.data_off;
+        it.existing_mask = (e.mask_off == kUnmasked) ? nullptr : (arena.data() + e.mask_off);
+        it.len           = e.len;
+        it.hit_count     = 0u;
+        items.push_back(it);
+        item_to_entry.push_back(i);
+    }
+    if (!items.empty()) {
+        const size_t rescued = BatchResolveAutoWildcardMisses(
+            pe, items.data(), items.size(), AutoWildcardScanMode::TextExactRva);
+        if (rescued > 0u) {
+            for (size_t k = 0u; k < items.size(); ++k) {
+                if (items[k].hit_count == 1u && items[k].hit_rva != 0u) {
+                    Entry& e = entries[item_to_entry[k]];
+                    e.hit_count = 1u;
+                    e.first_rva = items[k].hit_rva;
+                    ++auto_wildcard_rescued;
+                    if (e.collect_all && e.all_rvas.size() < max_collect_all) {
+                        e.all_rvas.push_back(items[k].hit_rva);
+                    }
+                }
+            }
+        }
+    }
+}
+
+bool ParallelRawAobCache::LookupUnique(const uint8_t* pat,
+                                       const uint8_t* mask,
+                                       size_t len,
+                                       uint32_t& out_rva) const {
+    if (!pat || len == 0u || len > 0xFFFFu) return false;
+    const uint64_t h = ComputeHash(pat, mask, len);
+    const auto it = by_hash.find(h);
+    if (it == by_hash.end()) return false;
+    for (uint32_t idx : it->second) {
+        if (EntryMatches(entries[idx], pat, mask, len)) {
+            out_rva = (entries[idx].hit_count == 1u) ? entries[idx].first_rva : 0u;
+            return true;
+        }
+    }
+    return false;
+}
+
+const std::vector<uint32_t>* ParallelRawAobCache::LookupAll(const uint8_t* pat,
+                                                            const uint8_t* mask,
+                                                            size_t len) const {
+    if (!pat || len == 0u || len > 0xFFFFu) return nullptr;
+    const uint64_t h = ComputeHash(pat, mask, len);
+    const auto it = by_hash.find(h);
+    if (it == by_hash.end()) return nullptr;
+    for (uint32_t idx : it->second) {
+        if (EntryMatches(entries[idx], pat, mask, len) && entries[idx].collect_all) {
+            return &entries[idx].all_rvas;
+        }
+    }
+    return nullptr;
+}
+
+} // namespace sig_engine

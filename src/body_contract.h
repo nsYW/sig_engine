@@ -373,6 +373,8 @@ struct BodyContractDumpRow {
     uint16_t    max_bytes    = 0u;
     uint64_t    prev_disp_h1 = 0ULL;    // Previous primary disp_hash (preserved as disp_hash_2 if distinct)
     uint64_t    prev_body_h1 = 0ULL;    // Previous primary body_hash (preserved as body_hash_2 if distinct)
+    uint64_t    prev_disp_h2 = 0ULL;    // Previous secondary disp_hash (preserved when prev_disp_h1 matches current)
+    uint64_t    prev_body_h2 = 0ULL;    // Previous secondary body_hash (preserved when prev_body_h1 matches current)
 };
 
 struct BodyContractDumpOptions {
@@ -428,8 +430,12 @@ inline bool DumpBodyContractsHeader(const PeView&                  pe,
         const BodyContractDigest d = r.rva
             ? ComputeFunctionBodyContract(pe, r.rva, r.max_bytes)
             : BodyContractDigest{};
-        const uint64_t sec_dh = (r.prev_disp_h1 != 0ULL && r.prev_disp_h1 != d.disp_hash) ? r.prev_disp_h1 : 0ULL;
-        const uint64_t sec_bh = (r.prev_body_h1 != 0ULL && r.prev_body_h1 != d.body_hash) ? r.prev_body_h1 : 0ULL;
+        const uint64_t sec_dh = (r.prev_disp_h1 != 0ULL && r.prev_disp_h1 != d.disp_hash)
+                                    ? r.prev_disp_h1
+                                    : ((r.prev_disp_h2 != 0ULL && r.prev_disp_h2 != d.disp_hash) ? r.prev_disp_h2 : 0ULL);
+        const uint64_t sec_bh = (r.prev_body_h1 != 0ULL && r.prev_body_h1 != d.body_hash)
+                                    ? r.prev_body_h1
+                                    : ((r.prev_body_h2 != 0ULL && r.prev_body_h2 != d.body_hash) ? r.prev_body_h2 : 0ULL);
         const char* nm   = (r.name && r.name[0]) ? r.name : "Unnamed";
         const char* bind = (r.binding_expr && r.binding_expr[0]) ? r.binding_expr : "0";
         const char* cont = (i + 1u < count) ? " \\" : "";

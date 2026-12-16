@@ -4,6 +4,7 @@
 #endif
 #include <windows.h>
 #include "sig_engine.h"
+#include "sig_internal.h"
 #include "x64_len_dec.h"
 
 #include <algorithm>
@@ -19,17 +20,6 @@
 namespace sig_engine {
 
 namespace {
-
-// POD-only SEH helpers (MSVC C2712: no C++ objects with destructors in __try functions).
-bool SafeCopyBytesPod(uintptr_t src, void* dst, size_t len) noexcept {
-    if (!src || !dst || len == 0u) return false;
-    __try {
-        std::memcpy(dst, reinterpret_cast<const void*>(src), len);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
 
 bool SafeReadPeLayoutPod(uintptr_t base,
                          uint32_t& out_lfanew,
@@ -69,26 +59,6 @@ bool SafeReadPeLayoutPod(uintptr_t base,
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
-}
-
-inline uint32_t HashU32Mix(uint32_t x) noexcept {
-    x ^= x >> 16;
-    x *= 0x85EBCA6Bu;
-    x ^= x >> 13;
-    x *= 0xC2B2AE35u;
-    x ^= x >> 16;
-    return x;
-}
-
-inline unsigned CalcWorkerCountResil(const PeView& pe, size_t max_chunks) noexcept {
-    if (!pe.allow_parallel) return 1u;
-    unsigned hw = std::thread::hardware_concurrency();
-    if (hw == 0u) hw = 4u;
-    if (hw > 8u) hw = 8u;
-    if (max_chunks < static_cast<size_t>(hw)) {
-        hw = static_cast<unsigned>(max_chunks);
-    }
-    return (hw == 0u) ? 1u : hw;
 }
 
 constexpr uint32_t kSha256K[64] = {
@@ -2031,7 +2001,7 @@ bool ComputePeFingerprint(const PeView& pe,
     (void)exp_sz;
 
     std::vector<uint8_t> hdr_buf(sec_end);
-    if (!SafeCopyBytesPod(pe.base, hdr_buf.data(), sec_end)) {
+    if (!detail::SafeCopyBytesPod(pe.base, hdr_buf.data(), sec_end)) {
         return false;
     }
 
@@ -2062,7 +2032,7 @@ bool ComputePeFingerprint(const PeView& pe,
         while (done < pdata_span) {
             const uint32_t rem = pdata_span - done;
             const size_t take = (rem < chunk.size()) ? static_cast<size_t>(rem) : chunk.size();
-            if (!SafeCopyBytesPod(pdata_addr + done, chunk.data(), take)) {
+            if (!detail::SafeCopyBytesPod(pdata_addr + done, chunk.data(), take)) {
                 return false;
             }
             hasher.Update(chunk.data(), take);
@@ -2413,7 +2383,7 @@ void BatchFindImm32InText(const PeView& pe,
 
     for (uint32_t i = 0u; i < static_cast<uint32_t>(count); ++i) {
         const uint32_t v = imms[i];
-        const uint32_t h = HashU32Mix(v);
+        const uint32_t h = detail::HashU32Mix(v);
         const uint32_t b1 = h & 0x7FFFFu;
         const uint32_t b2 = ((h * 0x9E3779B1u) >> 13) & 0x7FFFFu;
         bloom[b1 >> 6] |= (1ULL << (b1 & 63u));
@@ -2435,7 +2405,7 @@ void BatchFindImm32InText(const PeView& pe,
     const uint64_t* const bloom_ptr = bloom.data();
     const ImmSlot* const tbl_ptr = tbl.data();
     auto lookup_imm = [bloom_ptr, tbl_ptr, tbl_mask](uint32_t v) noexcept -> uint32_t {
-        const uint32_t h = HashU32Mix(v);
+        const uint32_t h = detail::HashU32Mix(v);
         const uint32_t b1 = h & 0x7FFFFu;
         if ((bloom_ptr[b1 >> 6] & (1ULL << (b1 & 63u))) == 0ULL) return kNil;
         const uint32_t b2 = ((h * 0x9E3779B1u) >> 13) & 0x7FFFFu;
@@ -2520,7 +2490,7 @@ void BatchFindImm32InText(const PeView& pe,
 
         static constexpr uint32_t kChunkSize = 4u * 1024u * 1024u;
         const size_t num_chunks = (static_cast<size_t>(scan_limit) + kChunkSize - 1u) / kChunkSize;
-        const unsigned num_threads = (num_chunks > 1u) ? CalcWorkerCountResil(pe, num_chunks) : 1u;
+        const unsigned num_threads = (num_chunks > 1u) ? detail::CalcWorkerCount(pe, num_chunks, 8u) : 1u;
 
         std::vector<std::vector<std::pair<uint32_t, Imm32Hit>>> chunk_hits(num_chunks);
         std::atomic<size_t> next_chunk{0u};
@@ -4702,7 +4672,7 @@ bool OverrideTable::ParseFromString(const char* json_text,
             const uint8_t* ptr = verify_pe->RvaToPtr(probe.rva, probe.len);
             uint8_t live_bytes[16]{};
             if (!ptr ||
-                !SafeCopyBytesPod(reinterpret_cast<uintptr_t>(ptr), live_bytes, probe.len) ||
+                !detail::SafeCopyBytesPod(reinterpret_cast<uintptr_t>(ptr), live_bytes, probe.len) ||
                 std::memcmp(live_bytes, probe.bytes, probe.len) != 0) {
                 *this = OverrideTable{};
                 return false;
@@ -4804,6 +4774,118 @@ bool OverrideTable::IsSubsystemForceDisabled(const char* name) const noexcept {
     return false;
 }
 
+bool LoadOverrideTableFromSearchDirs(const PeView& pe,
+                                     const wchar_t* filename,
+                                     const wchar_t* cache_dir,
+                                     const void* addr_in_dll,
+                                     bool cache_dir_first,
+                                     OverrideTable& out_table,
+                                     const wchar_t* optional_pe_file_path,
+                                     std::wstring* out_loaded_path) noexcept {
+    try {
+        out_table = OverrideTable{};
+        if (out_loaded_path) out_loaded_path->clear();
+        if (!pe.valid || !filename || !filename[0]) return false;
+
+        auto join_candidate = [filename](const wchar_t* dir) -> std::wstring {
+            if (!dir || !dir[0]) return {};
+            std::wstring path(dir);
+            const wchar_t back = path.back();
+            if (back != L'\\' && back != L'/') {
+                path.push_back(L'\\');
+            }
+            path += filename;
+            return path;
+        };
+
+        std::wstring cache_cand = join_candidate(cache_dir);
+        std::wstring dll_cand;
+        if (addr_in_dll != nullptr) {
+            HMODULE self_mod = nullptr;
+            if (GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                    reinterpret_cast<LPCWSTR>(addr_in_dll),
+                    &self_mod) &&
+                self_mod != nullptr) {
+                std::wstring mod_path(4096u, L'\0');
+                const DWORD n = GetModuleFileNameW(
+                    self_mod, mod_path.data(), static_cast<DWORD>(mod_path.size()));
+                if (n > 0u && n < mod_path.size()) {
+                    mod_path.resize(n);
+                    const size_t sl = mod_path.find_last_of(L"\\/");
+                    if (sl != std::wstring::npos) {
+                        mod_path.resize(sl + 1u);
+                        dll_cand = join_candidate(mod_path.c_str());
+                    }
+                }
+            }
+        }
+
+        std::vector<std::wstring> candidates;
+        candidates.reserve(2u);
+        auto append_unique = [&candidates](std::wstring&& p) {
+            if (p.empty()) return;
+            for (const auto& existing : candidates) {
+                if (_wcsicmp(existing.c_str(), p.c_str()) == 0) return;
+            }
+            candidates.push_back(std::move(p));
+        };
+
+        if (cache_dir_first) {
+            append_unique(std::move(cache_cand));
+            append_unique(std::move(dll_cand));
+        } else {
+            append_unique(std::move(dll_cand));
+            append_unique(std::move(cache_cand));
+        }
+
+        std::vector<std::wstring> existing;
+        existing.reserve(candidates.size());
+        for (auto& cand : candidates) {
+            const DWORD attr = GetFileAttributesW(cand.c_str());
+            if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0u) {
+                existing.push_back(std::move(cand));
+            }
+        }
+        if (existing.empty()) return false;
+
+        const bool has_opt_pe_path =
+            (optional_pe_file_path != nullptr && optional_pe_file_path[0] != L'\0');
+        bool compute_file_sha = has_opt_pe_path;
+        if (!compute_file_sha && pe.base != 0u) {
+            HMODULE pe_mod = nullptr;
+            if (GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                    reinterpret_cast<LPCWSTR>(pe.base),
+                    &pe_mod) &&
+                reinterpret_cast<uintptr_t>(pe_mod) == pe.base) {
+                compute_file_sha = true;
+            }
+        }
+
+        PeFingerprint fp{};
+        if (!ComputePeFingerprint(
+                pe, fp, compute_file_sha, has_opt_pe_path ? optional_pe_file_path : nullptr)) {
+            return false;
+        }
+
+        for (const auto& cand : existing) {
+            if (out_table.LoadFromFile(cand.c_str(), fp, &pe) && out_table.matched_pe) {
+                if (out_loaded_path) *out_loaded_path = cand;
+                return true;
+            }
+        }
+        out_table = OverrideTable{};
+        return false;
+    } catch (...) {
+        out_table = OverrideTable{};
+        if (out_loaded_path) out_loaded_path->clear();
+        return false;
+    }
+}
+
 bool RvaDiskCache::LoadWithAnchors(const DiskCacheConfig& cfg,
                                    const PeFingerprint& fp,
                                    const PeView& pe,
@@ -4893,7 +4975,7 @@ bool RvaDiskCache::LoadWithAnchors(const DiskCacheConfig& cfg,
         const uint8_t* mem = pe.RvaToPtr(a.rva, a.len);
         uint8_t live_bytes[16]{};
         if (!mem ||
-            !SafeCopyBytesPod(reinterpret_cast<uintptr_t>(mem), live_bytes, a.len) ||
+            !detail::SafeCopyBytesPod(reinterpret_cast<uintptr_t>(mem), live_bytes, a.len) ||
             std::memcmp(live_bytes, a.bytes, a.len) != 0) {
             return false;
         }

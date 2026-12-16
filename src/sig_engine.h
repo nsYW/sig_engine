@@ -663,6 +663,15 @@ struct OverrideTable {
     bool Empty() const noexcept { return sym_overrides.empty() && off_overrides.empty() && force_disable_subsystems.empty(); }
 };
 
+bool LoadOverrideTableFromSearchDirs(const PeView& pe,
+                                     const wchar_t* filename,
+                                     const wchar_t* cache_dir,
+                                     const void* addr_in_dll,
+                                     bool cache_dir_first,
+                                     OverrideTable& out_table,
+                                     const wchar_t* optional_pe_file_path = nullptr,
+                                     std::wstring* out_loaded_path = nullptr) noexcept;
+
 // Walks .pdata UNW_FLAG_CHAININFO chains to recover the primary root entry RVA (0 if unmapped).
 uint32_t ResolveRootFunctionRva(const PeView& pe, uint32_t any_rva) noexcept;
 
@@ -859,4 +868,6 @@ struct RuntimePdataIndex {
     [[nodiscard]] size_t Size() const noexcept { return ranges.size(); }
 };
 
-}
+} // namespace sig_engine
+
+#include "raw_aob_cache.h"
