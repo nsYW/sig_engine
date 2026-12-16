@@ -2,7 +2,9 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <type_traits>
 #include "sig_engine.h"
 #include "x64_len_dec.h"
 
@@ -24,6 +26,8 @@ struct BodyContractEntry {
     uint64_t    body_hash_1; // Primary accepted full normalized body hash (for strict mode)
     uint64_t    body_hash_2; // Optional secondary accepted body hash (0 if unused)
 };
+
+using BodyContract = BodyContractEntry;
 
 enum class BodyContractMode : uint8_t {
     kDisabled       = 0,
@@ -236,6 +240,210 @@ inline bool VerifyBodyContract(const PeView& pe,
                          (actual.body_hash == spec.body_hash_1) ||
                          (spec.body_hash_2 != 0ULL && actual.body_hash == spec.body_hash_2);
     return disp_ok && body_ok;
+}
+
+// Deterministic FNV-1a 64-bit hash over a BodyContract table (suitable for warm-cache salt keying).
+inline uint64_t ComputeContractTableHash(const BodyContract* table, size_t count) noexcept {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    auto mix64 = [&](uint64_t v) noexcept {
+        h ^= v;
+        h *= 0x100000001B3ULL;
+    };
+    if (!table) return h;
+    for (size_t i = 0u; i < count; ++i) {
+        mix64(table[i].disp_hash_1);
+        mix64(table[i].disp_hash_2);
+        mix64(table[i].body_hash_1);
+        mix64(table[i].body_hash_2);
+    }
+    return h;
+}
+
+struct BatchContractVerifyResult {
+    uint32_t checked  = 0u;
+    uint32_t verified = 0u;
+    uint32_t slept    = 0u;
+};
+
+struct BodyContractTarget {
+    BodyContract entry{};
+    uint32_t     rva     = 0u;
+    bool         enabled = true;
+};
+
+// Bounded comma-separated name appender for slept contract diagnostics.
+inline void AppendSleptContractName(char* dst, size_t dst_cap, size_t& pos, const char* name) noexcept {
+    if (!dst || dst_cap == 0u || !name || !name[0]) return;
+    if (pos + 2u >= dst_cap) return;
+    if (pos > 0u) {
+        dst[pos++] = ',';
+    }
+    const size_t nlen  = std::strlen(name);
+    const size_t avail = dst_cap - 1u - pos;
+    const size_t cp    = (nlen < avail) ? nlen : avail;
+    std::memcpy(dst + pos, name, cp);
+    pos += cp;
+    dst[pos] = '\0';
+}
+
+namespace detail {
+
+template <typename SleepFn>
+inline void InvokeSleepCallback(SleepFn&& on_sleep,
+                                size_t index,
+                                const BodyContract& spec,
+                                const BodyContractDigest& actual) noexcept {
+    if constexpr (std::is_invocable_v<SleepFn&, size_t, const BodyContract&, const BodyContractDigest&>) {
+        on_sleep(index, spec, actual);
+    } else if constexpr (std::is_invocable_v<SleepFn&, size_t, const BodyContract&>) {
+        on_sleep(index, spec);
+    } else {
+        on_sleep(index);
+    }
+}
+
+} // namespace detail
+
+// Batch verifies a parallel (table, rvas) array and invokes on_sleep on any mismatch.
+// Entries with rvas[i] == 0 or empty hashes (disp_hash_1 == 0 && body_hash_1 == 0) are skipped.
+template <typename SleepFn>
+inline BatchContractVerifyResult VerifyAndAutoSleepContracts(
+    const PeView&       pe,
+    const BodyContract* table,
+    const uint32_t*     rvas,
+    size_t              count,
+    BodyContractMode    mode,
+    SleepFn&&           on_sleep) noexcept {
+    BatchContractVerifyResult res{};
+    if (mode == BodyContractMode::kDisabled || !table || !rvas || count == 0u) {
+        return res;
+    }
+    for (size_t i = 0u; i < count; ++i) {
+        const uint32_t rva = rvas[i];
+        const BodyContract& spec = table[i];
+        if (rva == 0u || (spec.disp_hash_1 == 0ULL && spec.body_hash_1 == 0ULL)) {
+            continue;
+        }
+        ++res.checked;
+        BodyContractDigest actual{};
+        if (VerifyBodyContract(pe, rva, spec, mode, &actual)) {
+            ++res.verified;
+        } else {
+            ++res.slept;
+            detail::InvokeSleepCallback(on_sleep, i, spec, actual);
+        }
+    }
+    return res;
+}
+
+// Batch verifies an array of BodyContractTarget records and invokes on_sleep on any mismatch.
+template <typename SleepFn>
+inline BatchContractVerifyResult VerifyAndAutoSleepContracts(
+    const PeView&             pe,
+    const BodyContractTarget* targets,
+    size_t                    count,
+    BodyContractMode          mode,
+    SleepFn&&                 on_sleep) noexcept {
+    BatchContractVerifyResult res{};
+    if (mode == BodyContractMode::kDisabled || !targets || count == 0u) {
+        return res;
+    }
+    for (size_t i = 0u; i < count; ++i) {
+        const BodyContractTarget& t = targets[i];
+        if (!t.enabled || t.rva == 0u ||
+            (t.entry.disp_hash_1 == 0ULL && t.entry.body_hash_1 == 0ULL)) {
+            continue;
+        }
+        ++res.checked;
+        BodyContractDigest actual{};
+        if (VerifyBodyContract(pe, t.rva, t.entry, mode, &actual)) {
+            ++res.verified;
+        } else {
+            ++res.slept;
+            detail::InvokeSleepCallback(on_sleep, i, t.entry, actual);
+        }
+    }
+    return res;
+}
+
+struct BodyContractDumpRow {
+    const char* name         = nullptr;
+    const char* binding_expr = nullptr; // Macro field binding token(s), e.g. "rva_foo, near_foo" or "kFooSpec"
+    uint32_t    rva          = 0u;
+    uint16_t    max_bytes    = 0u;
+    uint64_t    prev_disp_h1 = 0ULL;    // Previous primary disp_hash (preserved as disp_hash_2 if distinct)
+    uint64_t    prev_body_h1 = 0ULL;    // Previous primary body_hash (preserved as body_hash_2 if distinct)
+};
+
+struct BodyContractDumpOptions {
+    const char* game_label     = "Clausewitz";
+    const char* macro_name     = "BODY_CONTRACT_SLOTS";
+    const char* refresh_cmd    = nullptr;
+    const char* format_comment = nullptr;
+};
+
+// Generates a deterministic C++ header defining <macro_name>(X) rows for --dump-contracts.
+inline bool DumpBodyContractsHeader(const PeView&                  pe,
+                                    const BodyContractDumpRow*     rows,
+                                    size_t                         count,
+                                    const char*                    out_header_path,
+                                    const BodyContractDumpOptions& opts = {}) noexcept {
+    if (!pe.valid || !out_header_path || !out_header_path[0]) return false;
+    if (count > 0u && !rows) return false;
+
+    FILE* fp = nullptr;
+#if defined(_MSC_VER)
+    if (fopen_s(&fp, out_header_path, "wb") != 0 || !fp) return false;
+#else
+    fp = std::fopen(out_header_path, "wb");
+    if (!fp) return false;
+#endif
+
+    const char* game_label = (opts.game_label && opts.game_label[0]) ? opts.game_label : "Clausewitz";
+    const char* macro_name = (opts.macro_name && opts.macro_name[0]) ? opts.macro_name : "BODY_CONTRACT_SLOTS";
+
+    std::fprintf(fp, "#pragma once\n");
+    std::fprintf(fp, "#include <cstdint>\n\n");
+    std::fprintf(fp, "// Auto-generated Normalized Body & Struct-Displacement Contracts for %s.\n", game_label);
+    std::fprintf(fp, "// Source PE: ts=0x%08X img=0x%X\n", pe.timestamp, pe.size_of_image);
+    if (opts.refresh_cmd && opts.refresh_cmd[0]) {
+        std::fprintf(fp, "// Refresh after any %s game update via:\n", game_label);
+        std::fprintf(fp, "//   %s\n", opts.refresh_cmd);
+    }
+    if (opts.format_comment && opts.format_comment[0]) {
+        std::fprintf(fp, "// Format: %s\n", opts.format_comment);
+    } else {
+        std::fprintf(fp, "// Format: X(name, binding, disp_hash_1, disp_hash_2, body_hash_1, body_hash_2)\n");
+    }
+
+    if (count == 0u) {
+        std::fprintf(fp, "#define %s(X)\n", macro_name);
+        std::fclose(fp);
+        return true;
+    }
+
+    std::fprintf(fp, "#define %s(X) \\\n", macro_name);
+    for (size_t i = 0u; i < count; ++i) {
+        const BodyContractDumpRow& r = rows[i];
+        const BodyContractDigest d = r.rva
+            ? ComputeFunctionBodyContract(pe, r.rva, r.max_bytes)
+            : BodyContractDigest{};
+        const uint64_t sec_dh = (r.prev_disp_h1 != 0ULL && r.prev_disp_h1 != d.disp_hash) ? r.prev_disp_h1 : 0ULL;
+        const uint64_t sec_bh = (r.prev_body_h1 != 0ULL && r.prev_body_h1 != d.body_hash) ? r.prev_body_h1 : 0ULL;
+        const char* nm   = (r.name && r.name[0]) ? r.name : "Unnamed";
+        const char* bind = (r.binding_expr && r.binding_expr[0]) ? r.binding_expr : "0";
+        const char* cont = (i + 1u < count) ? " \\" : "";
+        std::fprintf(fp,
+                     "    X(\"%s\", %s, 0x%016llXULL, 0x%016llXULL, 0x%016llXULL, 0x%016llXULL)%s\n",
+                     nm, bind,
+                     static_cast<unsigned long long>(d.disp_hash),
+                     static_cast<unsigned long long>(sec_dh),
+                     static_cast<unsigned long long>(d.body_hash),
+                     static_cast<unsigned long long>(sec_bh),
+                     cont);
+    }
+    std::fclose(fp);
+    return true;
 }
 
 } // namespace sig_engine
