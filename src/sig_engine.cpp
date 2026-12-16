@@ -247,19 +247,32 @@ inline uint16_t X64PairCommonness(uint8_t b0, uint8_t b1) noexcept {
 bool PickBest2ByteAnchor(const uint8_t* bytes,
                          const uint8_t* mask,
                          size_t len,
-                         uint16_t& out_anchor_off) noexcept {
+                         uint16_t& out_anchor_off,
+                         const uint16_t* freq2 = nullptr) noexcept {
     if (!bytes || len < 2u) return false;
+    uint16_t best_freq = 0xFFFFu;
     uint16_t best_score = 0xFFFFu;
     size_t best_pos = 0u;
     bool found = false;
     for (size_t i = 0u; i + 1u < len; ++i) {
         if (mask && (mask[i] == 0u || mask[i + 1u] == 0u)) continue;
         const uint16_t sc = X64PairCommonness(bytes[i], bytes[i + 1u]);
-        if (!found || sc < best_score) {
-            best_score = sc;
-            best_pos = i;
-            found = true;
-            if (best_score <= 20u) break;
+        if (freq2) {
+            const uint16_t key = static_cast<uint16_t>(
+                bytes[i] | (static_cast<uint16_t>(bytes[i + 1u]) << 8));
+            const uint16_t fr = freq2[key];
+            if (!found || fr < best_freq || (fr == best_freq && sc < best_score)) {
+                best_freq = fr;
+                best_score = sc;
+                best_pos = i;
+                found = true;
+            }
+        } else {
+            if (!found || sc < best_score) {
+                best_score = sc;
+                best_pos = i;
+                found = true;
+            }
         }
     }
     if (!found || best_pos > 0xFFFFu) return false;
@@ -1549,13 +1562,42 @@ void ScanPatternsTextImpl(const PeView& pe,
     std::vector<uint8_t>  rare_byte(pat_count, 0);
     std::vector<uint32_t> fallback_idx;
 
+    std::vector<uint16_t> freq;
+    const uint16_t* freq_ptr = nullptr;
+    if (pat_count >= 4u && t_len >= 65536u) {
+        freq.assign(65536u, 0u);
+        uint16_t* const fdst = freq.data();
+        static constexpr uint32_t kSampleWindows = 64u;
+        static constexpr uint32_t kWindowBytes   = 4096u;
+        if (t_len <= kSampleWindows * kWindowBytes) {
+            for (uint32_t j = 0u; j + 1u < t_len; ++j) {
+                const uint16_t k = static_cast<uint16_t>(
+                    t_ptr[j] | (static_cast<uint16_t>(t_ptr[j + 1u]) << 8));
+                uint16_t& c = fdst[k];
+                c = static_cast<uint16_t>(c + (c != 0xFFFFu));
+            }
+        } else {
+            const uint32_t stride = (t_len - kWindowBytes) / (kSampleWindows - 1u);
+            for (uint32_t w = 0u; w < kSampleWindows; ++w) {
+                const uint8_t* const wp = t_ptr + static_cast<size_t>(w) * stride;
+                for (uint32_t j = 0u; j + 1u < kWindowBytes; ++j) {
+                    const uint16_t k = static_cast<uint16_t>(
+                        wp[j] | (static_cast<uint16_t>(wp[j + 1u]) << 8));
+                    uint16_t& c = fdst[k];
+                    c = static_cast<uint16_t>(c + (c != 0xFFFFu));
+                }
+            }
+        }
+        freq_ptr = fdst;
+    }
+
     uint32_t max_pat_len = 0;
     size_t bucketed_count = 0;
     for (uint32_t i = 0; i < static_cast<uint32_t>(pat_count); ++i) {
         const auto& p = pats[i];
         if (p.len == 0 || p.anchor_len == 0 || p.len > t_len) continue;
         uint16_t aoff = 0u;
-        if (!PickBest2ByteAnchor(p.bytes, p.mask, p.len, aoff)) {
+        if (!PickBest2ByteAnchor(p.bytes, p.mask, p.len, aoff, freq_ptr)) {
             fallback_idx.push_back(i);
             continue;
         }
@@ -1583,6 +1625,10 @@ void ScanPatternsTextImpl(const PeView& pe,
         std::vector<std::vector<std::pair<uint32_t, uint32_t>>> chunk_hits(num_chunks);
         std::atomic<size_t> next_chunk{0};
 
+        const uint64_t* const occ_ptr = occ.data();
+        const uint32_t* const head_ptr = head.data();
+        const uint32_t* const next_ptr = next.data();
+
         auto worker_fn = [&]() {
             std::vector<uint8_t>  chunk_sat(pat_count, 0);
             std::vector<uint16_t> chunk_cnt(pat_count, 0);
@@ -1599,22 +1645,17 @@ void ScanPatternsTextImpl(const PeView& pe,
                 const uint32_t chunk_end = (static_cast<uint64_t>(chunk_beg) + kChunkSize < t_len)
                                                ? (chunk_beg + kChunkSize)
                                                : t_len;
-                // Overlap adjacent chunk by max_pat_len bytes so cross-boundary anchors are never missed.
                 const uint32_t scan_end = (static_cast<uint64_t>(chunk_end) + max_pat_len < t_len)
                                               ? (chunk_end + max_pat_len)
                                               : t_len;
 
                 auto& local_out = chunk_hits[c];
-                for (uint32_t pos = chunk_beg; pos + 1u < scan_end; ++pos) {
-                    const uint16_t key = static_cast<uint16_t>(
-                        t_ptr[pos] | (static_cast<uint16_t>(t_ptr[pos + 1u]) << 8));
-                    if ((occ[key >> 6] & (1ULL << (key & 63u))) == 0) continue;
-
-                    for (uint32_t idx = head[key]; idx != kNil; idx = next[idx]) {
+                auto check_bucket = [&](uint32_t hit_pos, uint16_t key) {
+                    for (uint32_t idx = head_ptr[key]; idx != kNil; idx = next_ptr[idx]) {
                         if (chunk_sat[idx]) continue;
                         const uint32_t aoff = anchor_pos[idx];
-                        if (pos < aoff) continue;
-                        const uint32_t cand_off = pos - aoff;
+                        if (hit_pos < aoff) continue;
+                        const uint32_t cand_off = hit_pos - aoff;
                         if (cand_off < chunk_beg || cand_off >= chunk_end) continue;
                         const auto& p = pats[idx];
                         if (cand_off + p.len > t_len) continue;
@@ -1639,6 +1680,41 @@ void ScanPatternsTextImpl(const PeView& pe,
                             }
                         }
                     }
+                };
+
+                uint32_t pos = chunk_beg;
+                const uint32_t unroll_limit = (scan_end >= 8u) ? (scan_end - 7u) : chunk_beg;
+                for (; pos < unroll_limit; pos += 7u) {
+                    uint64_t w = 0ULL;
+                    std::memcpy(&w, t_ptr + pos, 8u);
+                    const uint16_t k0 = static_cast<uint16_t>(w);
+                    const uint16_t k1 = static_cast<uint16_t>(w >> 8);
+                    const uint16_t k2 = static_cast<uint16_t>(w >> 16);
+                    const uint16_t k3 = static_cast<uint16_t>(w >> 24);
+                    const uint16_t k4 = static_cast<uint16_t>(w >> 32);
+                    const uint16_t k5 = static_cast<uint16_t>(w >> 40);
+                    const uint16_t k6 = static_cast<uint16_t>(w >> 48);
+                    const uint64_t m0 = (occ_ptr[k0 >> 6] >> (k0 & 63u)) & 1ULL;
+                    const uint64_t m1 = (occ_ptr[k1 >> 6] >> (k1 & 63u)) & 1ULL;
+                    const uint64_t m2 = (occ_ptr[k2 >> 6] >> (k2 & 63u)) & 1ULL;
+                    const uint64_t m3 = (occ_ptr[k3 >> 6] >> (k3 & 63u)) & 1ULL;
+                    const uint64_t m4 = (occ_ptr[k4 >> 6] >> (k4 & 63u)) & 1ULL;
+                    const uint64_t m5 = (occ_ptr[k5 >> 6] >> (k5 & 63u)) & 1ULL;
+                    const uint64_t m6 = (occ_ptr[k6 >> 6] >> (k6 & 63u)) & 1ULL;
+                    if ((m0 | m1 | m2 | m3 | m4 | m5 | m6) == 0ULL) continue;
+                    if (m0) check_bucket(pos, k0);
+                    if (m1) check_bucket(pos + 1u, k1);
+                    if (m2) check_bucket(pos + 2u, k2);
+                    if (m3) check_bucket(pos + 3u, k3);
+                    if (m4) check_bucket(pos + 4u, k4);
+                    if (m5) check_bucket(pos + 5u, k5);
+                    if (m6) check_bucket(pos + 6u, k6);
+                }
+                for (; pos + 1u < scan_end; ++pos) {
+                    const uint16_t key = static_cast<uint16_t>(
+                        t_ptr[pos] | (static_cast<uint16_t>(t_ptr[pos + 1u]) << 8));
+                    if ((occ_ptr[key >> 6] & (1ULL << (key & 63u))) == 0ULL) continue;
+                    check_bucket(pos, key);
                 }
             }
         };
