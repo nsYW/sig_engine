@@ -35,6 +35,7 @@ inline int32_t ReadS32(const uint8_t* p) {
 namespace detail {
 
 inline bool IsInvalid64Opcode1(uint8_t op) {
+    if ((op & 0xF0u) == 0x40u) return true;
     switch (op) {
         case 0x06: case 0x07: case 0x0E:
         case 0x16: case 0x17: case 0x1E: case 0x1F:
@@ -122,7 +123,7 @@ inline InsnInfo DecodeInsn(const uint8_t* code, size_t max_len) {
         }
     }
 
-    if (pos < lim && (code[pos] & 0xF0) == 0x40) {
+    while (pos < lim && (code[pos] & 0xF0) == 0x40) {
         rex = code[pos++];
     }
     if (pos >= lim) return out;
@@ -431,30 +432,32 @@ inline bool VerifySafeProloguePatch(const uint8_t* fn_bytes,
     out_patch_len = 0;
     if (!fn_bytes || fn_size == 0 || min_bytes == 0 || fn_size < min_bytes) return false;
 
-    const size_t patch_len = relocatable
-        ? AutoComputeRelocatableLen(fn_bytes, fn_size, min_bytes)
-        : AutoComputeNearLen(fn_bytes, fn_size, min_bytes);
-    if (patch_len == 0 || patch_len > fn_size) return false;
+    const size_t patch_offset = ResolveCetSafePatchOffset(fn_bytes, fn_size);
+    if (fn_size < patch_offset + min_bytes) return false;
 
-    // 1. Reject self-targeting RIP-relative or rel32 instructions inside [0, patch_len).
-    size_t off = 0;
-    while (off < patch_len) {
-        const InsnInfo ins = DecodeInsn(fn_bytes + off, patch_len - off);
-        if (ins.len == 0 || off + ins.len > patch_len) return false;
+    const size_t patch_len = relocatable
+        ? AutoComputeRelocatableLen(fn_bytes + patch_offset, fn_size - patch_offset, min_bytes)
+        : AutoComputeNearLen(fn_bytes + patch_offset, fn_size - patch_offset, min_bytes);
+    if (patch_len == 0 || patch_offset + patch_len > fn_size) return false;
+
+    const int64_t patch_beg_s64 = static_cast<int64_t>(patch_offset);
+    const int64_t patch_end_s64 = static_cast<int64_t>(patch_offset + patch_len);
+    size_t off = patch_offset;
+    while (off < patch_offset + patch_len) {
+        const InsnInfo ins = DecodeInsn(fn_bytes + off, (patch_offset + patch_len) - off);
+        if (ins.len == 0 || off + ins.len > patch_offset + patch_len) return false;
         if (ins.has_rip_rel && ins.disp_size == 4) {
             const int64_t tgt = static_cast<int64_t>(off) + ins.len + ins.disp32;
-            if (tgt >= 0 && tgt < static_cast<int64_t>(patch_len)) return false;
+            if (tgt >= patch_beg_s64 && tgt < patch_end_s64) return false;
         }
         if (ins.is_direct_call_rel32 || ins.is_direct_jmp_rel32 || ins.is_jcc_rel32) {
             const int64_t tgt = static_cast<int64_t>(off) + ins.len + ins.rel32;
-            if (tgt >= 0 && tgt < static_cast<int64_t>(patch_len)) return false;
+            if (tgt >= patch_beg_s64 && tgt < patch_end_s64) return false;
         }
         off += ins.len;
     }
 
-    // 2. Scan the entire function body for short/long branches targeting (0, patch_len).
     off = 0;
-    const int64_t patch_len_s64 = static_cast<int64_t>(patch_len);
     while (off < fn_size) {
         const InsnInfo ins = DecodeInsn(fn_bytes + off, fn_size - off);
         if (ins.len == 0) {
@@ -464,10 +467,10 @@ inline bool VerifySafeProloguePatch(const uint8_t* fn_bytes,
         if (ins.is_rel8_branch && ins.imm_size == 1 && off + ins.imm_off < fn_size) {
             const int8_t rel8 = static_cast<int8_t>(fn_bytes[off + ins.imm_off]);
             const int64_t tgt = static_cast<int64_t>(off) + ins.len + rel8;
-            if (tgt > 0 && tgt < patch_len_s64) return false;
+            if (tgt > patch_beg_s64 && tgt < patch_end_s64) return false;
         } else if (ins.is_direct_call_rel32 || ins.is_direct_jmp_rel32 || ins.is_jcc_rel32) {
             const int64_t tgt = static_cast<int64_t>(off) + ins.len + ins.rel32;
-            if (tgt > 0 && tgt < patch_len_s64) return false;
+            if (tgt > patch_beg_s64 && tgt < patch_end_s64) return false;
         }
         off += ins.len;
     }

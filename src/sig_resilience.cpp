@@ -195,6 +195,7 @@ struct DecodedX64Ex {
     uint8_t rm_field  = 0;    // 0..15 (includes REX.B)
     uint8_t modrm_reg = 0;    // raw 0..7 (opcode extension)
     uint8_t vex_pp    = 0;    // 0=none, 1=66, 2=F3, 3=F2
+    uint8_t vex_vvvv  = 0xFF; // 0..15 decoded from VEX/EVEX ~vvvv
     bool    has_66    = false;
     bool    has_f2    = false;
     bool    has_f3    = false;
@@ -234,7 +235,7 @@ DecodedX64Ex DecodeEx(const uint8_t* code, size_t max_len) noexcept {
         }
     }
 
-    if (pos < lim && (code[pos] & 0xF0u) == 0x40u) {
+    while (pos < lim && (code[pos] & 0xF0u) == 0x40u) {
         const uint8_t rex = code[pos++];
         ex.has_rex = true;
         ex.rex_w = (rex & 0x08u) != 0u;
@@ -249,6 +250,7 @@ DecodedX64Ex DecodeEx(const uint8_t* code, size_t max_len) noexcept {
             ex.map = 1u;
             const uint8_t b1 = code[pos + 1u];
             ex.rex_r = (b1 & 0x80u) == 0u;
+            ex.vex_vvvv = static_cast<uint8_t>((~(b1 >> 3u)) & 0x0Fu);
             ex.vex_l = (b1 & 0x04u) != 0u;
             ex.vex_pp = static_cast<uint8_t>(b1 & 0x03u);
         } else if (code[pos] == 0xC4u && pos + 3u <= ex.base.opcode_off) {
@@ -260,6 +262,7 @@ DecodedX64Ex DecodeEx(const uint8_t* code, size_t max_len) noexcept {
             ex.rex_x = (b1 & 0x40u) == 0u;
             ex.rex_b = (b1 & 0x20u) == 0u;
             ex.rex_w = (b2 & 0x80u) != 0u;
+            ex.vex_vvvv = static_cast<uint8_t>((~(b2 >> 3u)) & 0x0Fu);
             ex.vex_l = (b2 & 0x04u) != 0u;
             ex.vex_pp = static_cast<uint8_t>(b2 & 0x03u);
         } else if (code[pos] == 0x62u && pos + 4u <= ex.base.opcode_off) {
@@ -272,6 +275,7 @@ DecodedX64Ex DecodeEx(const uint8_t* code, size_t max_len) noexcept {
             ex.rex_x = (b1 & 0x40u) == 0u;
             ex.rex_b = (b1 & 0x20u) == 0u;
             ex.rex_w = (b2 & 0x80u) != 0u;
+            ex.vex_vvvv = static_cast<uint8_t>((~(b2 >> 3u)) & 0x0Fu);
             ex.vex_pp = static_cast<uint8_t>(b2 & 0x03u);
             ex.vex_l = ((b3 >> 5) & 3u) != 0u;
         } else if (code[pos] == 0x0Fu) {
@@ -395,7 +399,7 @@ int ClassifyInsnForSpp64(const DecodedX64Ex& ex) noexcept {
         if (op == 0x10u || op == 0x28u || op == 0x6Eu || op == 0x6Fu) return 56;
         if (op == 0x11u || op == 0x29u || op == 0x7Eu || op == 0x7Fu || op == 0xD6u) return 57;
         if (op == 0x2Eu || op == 0x2Fu || op == 0xC2u) return 58;
-        return 59 + static_cast<int>(op & 3u);
+        return 59;
     }
 
     return 61 + static_cast<int>(op & 1u);
@@ -592,6 +596,7 @@ void ClassifyMemAccess(const DecodedX64Ex& ex, uint8_t& out_size, bool& out_is_w
         if (op == 0xA3u) { out_size = gp_sz; out_is_write = false; return; }
         if (op == 0xABu || op == 0xB3u || op == 0xBBu) { out_size = gp_sz; out_is_write = true; return; }
         if (op == 0xBAu) { out_size = gp_sz; out_is_write = (ex.modrm_reg != 4u); return; }
+        if (op == 0xA4u || op == 0xA5u || op == 0xACu || op == 0xADu) { out_size = gp_sz; out_is_write = true; return; }
         if (op == 0xB0u || op == 0xC0u) { out_size = 1u; out_is_write = true; return; }
         if (op == 0xB1u || op == 0xC1u) { out_size = gp_sz; out_is_write = true; return; }
 
@@ -633,6 +638,17 @@ void ClassifyMemAccess(const DecodedX64Ex& ex, uint8_t& out_size, bool& out_is_w
             return;
         }
         if (op == 0xD6u) { out_size = 8u; out_is_write = true; return; }
+    }
+
+    if (!ex.is_vex && ex.map == 2u && op == 0xF1u && !ex.has_f2) {
+        out_size = gp_sz;
+        out_is_write = true;
+        return;
+    }
+
+    if (ex.map == 3u && op >= 0x14u && op <= 0x17u) {
+        out_size = (op == 0x14u) ? 1u : ((op == 0x15u) ? 2u : ((op == 0x16u && ex.rex_w) ? 8u : 4u));
+        out_is_write = true;
     }
 }
 
@@ -684,9 +700,29 @@ void StepAffineInsn(const DecodedX64Ex& ex,
 
     if (ex.is_vex) {
         invalidate_stack_if_mem_write();
-        // VEX instructions primarily touch XMM/YMM/ZMM; only BMI/VEX GPR instructions write GPRs.
-        if (ex.map == 2u && ex.base.modrm_off != 0u) {
-            kill_gpr(ex.reg_field);
+        if (ex.base.modrm_off != 0u) {
+            if (ex.map == 2u) {
+                if (op == 0xF3u) {
+                    kill_gpr(ex.vex_vvvv);
+                } else if (op == 0xF6u) {
+                    kill_gpr(ex.reg_field);
+                    kill_gpr(ex.vex_vvvv);
+                } else {
+                    kill_gpr(ex.reg_field);
+                }
+            } else if (ex.map == 3u) {
+                if (op == 0xF0u) {
+                    kill_gpr(ex.reg_field);
+                } else if (op >= 0x14u && op <= 0x17u && !ex.is_mem) {
+                    kill_gpr(ex.rm_field);
+                }
+            } else if (ex.map == 1u) {
+                if (op == 0x7Eu && ex.vex_pp == 1u && !ex.is_mem) {
+                    kill_gpr(ex.rm_field);
+                } else if (op == 0x50u || op == 0xD7u || op == 0x2Cu || op == 0x2Du) {
+                    kill_gpr(ex.reg_field);
+                }
+            }
         }
         return;
     }
@@ -1156,6 +1192,30 @@ void StepAffineInsn(const DecodedX64Ex& ex,
             }
             return;
         }
+        if (op == 0xA0u || op == 0xA1u) {
+            kill_gpr(0u);
+            return;
+        }
+        if (op >= 0xA4u && op <= 0xAFu) {
+            if (ex.has_f2 || ex.has_f3) kill_gpr(1u);
+            if (op == 0xA4u || op == 0xA5u) {
+                st.InvalidateAllStack();
+                kill_gpr(6u);
+                kill_gpr(7u);
+            } else if (op == 0xA6u || op == 0xA7u) {
+                kill_gpr(6u);
+                kill_gpr(7u);
+            } else if (op == 0xAAu || op == 0xABu) {
+                st.InvalidateAllStack();
+                kill_gpr(7u);
+            } else if (op == 0xACu || op == 0xADu) {
+                kill_gpr(0u);
+                kill_gpr(6u);
+            } else if (op == 0xAEu || op == 0xAFu) {
+                kill_gpr(7u);
+            }
+            return;
+        }
         invalidate_stack_if_mem_write();
         return;
     }
@@ -1171,6 +1231,14 @@ void StepAffineInsn(const DecodedX64Ex& ex,
         }
         if (op >= 0x90u && op <= 0x9Fu) {
             if (!ex.is_mem) kill_gpr(NormalizeGpr8(ex.rm_field, ex.has_rex));
+            return;
+        }
+        if (op == 0xA4u || op == 0xA5u || op == 0xACu || op == 0xADu) {
+            if (!ex.is_mem) kill_gpr(ex.rm_field);
+            return;
+        }
+        if (op == 0xC7u && !ex.is_mem && (ex.modrm_reg == 6u || ex.modrm_reg == 7u)) {
+            kill_gpr(ex.rm_field);
             return;
         }
         if (op == 0x7Eu && !ex.has_f3 && !ex.is_mem) {
@@ -1198,6 +1266,22 @@ void StepAffineInsn(const DecodedX64Ex& ex,
                 kill_gpr(r2);
             }
             return;
+        }
+        return;
+    }
+
+    if (ex.map == 2u) {
+        invalidate_stack_if_mem_write();
+        if (op == 0xF0u || (op == 0xF1u && ex.has_f2) || op == 0xF6u) {
+            kill_gpr(ex.reg_field);
+        }
+        return;
+    }
+
+    if (ex.map == 3u) {
+        invalidate_stack_if_mem_write();
+        if (op >= 0x14u && op <= 0x17u && !ex.is_mem) {
+            kill_gpr(ex.rm_field);
         }
         return;
     }
@@ -2741,9 +2825,10 @@ AffineSliceResult BoundedAffineSlicer::SliceAt(const PeView& pe, const AffineSli
     }
 
     struct BranchSnap {
-        uint32_t    target_rva = 0u;
-        uint32_t    src_rva    = 0u;
-        bool        used       = false;
+        uint32_t    target_rva  = 0u;
+        uint32_t    src_rva     = 0u;
+        uint16_t    merge_count = 0u;
+        bool        used        = false;
         AffineState state{};
     };
     static constexpr size_t kMaxSnaps = 64u;
@@ -2757,6 +2842,7 @@ AffineSliceResult BoundedAffineSlicer::SliceAt(const PeView& pe, const AffineSli
             if (snaps[i].used && snaps[i].target_rva == target_rva) {
                 MergeAffineState(snaps[i].state, cur);
                 if (src_rva > snaps[i].src_rva) snaps[i].src_rva = src_rva;
+                if (snaps[i].merge_count < 0xFFFFu) ++snaps[i].merge_count;
                 return;
             }
             if (!snaps[i].used && free_idx == kMaxSnaps) free_idx = i;
@@ -2765,6 +2851,7 @@ AffineSliceResult BoundedAffineSlicer::SliceAt(const PeView& pe, const AffineSli
             snaps[free_idx].used = true;
             snaps[free_idx].target_rva = target_rva;
             snaps[free_idx].src_rva = src_rva;
+            snaps[free_idx].merge_count = 1u;
             snaps[free_idx].state = cur;
         } else {
             snap_overflow = true;
@@ -2805,17 +2892,159 @@ AffineSliceResult BoundedAffineSlicer::SliceAt(const PeView& pe, const AffineSli
         }
     };
 
+    const uint32_t target_off = q.target_insn_rva - chunk_beg;
+
+    struct SpanningLoop {
+        uint32_t head_off       = 0u;
+        uint32_t tail_off       = 0u;
+        uint16_t gpr_mask       = 0u;
+        bool     clobbers_rsp   = false;
+        bool     clobbers_stack = false;
+        bool     applied        = false;
+    };
+    static constexpr size_t kMaxSpanLoops = 8u;
+    std::array<SpanningLoop, kMaxSpanLoops> span_loops{};
+    size_t span_loop_cnt = 0u;
+    {
+        uint32_t scan_off = 0u;
+        size_t scan_steps = 0u;
+        constexpr size_t kMaxScanSteps = kMaxStepInsns * 4u;
+        while (scan_off < span && scan_steps < kMaxScanSteps) {
+            const DecodedX64Ex sex = DecodeEx(code + scan_off, static_cast<size_t>(span - scan_off));
+            if (sex.base.len == 0u) break;
+            if (scan_off > target_off) {
+                int64_t tgt_off = -1;
+                if (sex.base.is_rel8_branch && sex.base.imm_size == 1u) {
+                    const int8_t rel8 = static_cast<int8_t>(code[scan_off + sex.base.imm_off]);
+                    tgt_off = static_cast<int64_t>(scan_off) + sex.base.len + rel8;
+                } else if (sex.base.is_jcc_rel32 || sex.base.is_direct_jmp_rel32) {
+                    tgt_off = static_cast<int64_t>(scan_off) + sex.base.len + sex.base.rel32;
+                }
+                if (tgt_off >= 0 && tgt_off < static_cast<int64_t>(scan_off) &&
+                    static_cast<uint32_t>(tgt_off) <= target_off) {
+                    const uint32_t h_off = static_cast<uint32_t>(tgt_off);
+                    if (span_loop_cnt < kMaxSpanLoops) {
+                        span_loops[span_loop_cnt].head_off = h_off;
+                        span_loops[span_loop_cnt].tail_off = scan_off;
+                        ++span_loop_cnt;
+                    } else {
+                        if (h_off < span_loops[0].head_off) span_loops[0].head_off = h_off;
+                        if (scan_off > span_loops[0].tail_off) span_loops[0].tail_off = scan_off;
+                    }
+                }
+            }
+            scan_off += sex.base.len;
+            ++scan_steps;
+        }
+
+        if (span_loop_cnt > 0u) {
+            uint32_t min_head = span_loops[0].head_off;
+            uint32_t max_tail = span_loops[0].tail_off;
+            for (size_t li = 1u; li < span_loop_cnt; ++li) {
+                if (span_loops[li].head_off < min_head) min_head = span_loops[li].head_off;
+                if (span_loops[li].tail_off > max_tail) max_tail = span_loops[li].tail_off;
+            }
+            uint32_t w_off = min_head;
+            size_t w_steps = 0u;
+            while (w_off < max_tail && w_steps < kMaxScanSteps) {
+                const DecodedX64Ex wex = DecodeEx(code + w_off, static_cast<size_t>(span - w_off));
+                if (wex.base.len == 0u) break;
+                AffineState probe{};
+                for (uint8_t r = 0u; r < kNumGprs; ++r) {
+                    probe.gpr[r] = AffineVal{AffineBaseKind::ArgReg, r, 0u, {0, 0, 0}};
+                }
+                probe.rsp_valid = true;
+                probe.has_rbp_frame = true;
+                StepAffineInsn(wex, code + w_off, chunk_beg + w_off, probe);
+
+                uint16_t w_gpr = 0u;
+                for (uint8_t r = 0u; r < kNumGprs; ++r) {
+                    const AffineVal expected{AffineBaseKind::ArgReg, r, 0u, {0, 0, 0}};
+                    if (!AffineValEquals(probe.gpr[r], expected)) {
+                        w_gpr |= static_cast<uint16_t>(1u << r);
+                    }
+                }
+                const bool w_rsp = (!probe.rsp_valid || probe.rsp_delta != 0);
+                if (!probe.has_rbp_frame || probe.rbp_delta != 0) {
+                    w_gpr |= static_cast<uint16_t>(1u << 5u);
+                }
+                bool w_stk = w_rsp;
+                if (!w_stk && wex.is_mem) {
+                    uint8_t acc_sz = 0u;
+                    bool is_wr = false;
+                    ClassifyMemAccess(wex, acc_sz, is_wr);
+                    if (is_wr && !wex.base.has_rip_rel &&
+                        (wex.base.base_reg == 4u || wex.base.base_reg == 5u)) {
+                        w_stk = true;
+                    }
+                }
+                for (size_t li = 0u; li < span_loop_cnt; ++li) {
+                    if (w_off >= span_loops[li].head_off && w_off < span_loops[li].tail_off) {
+                        span_loops[li].gpr_mask |= w_gpr;
+                        if (w_rsp) span_loops[li].clobbers_rsp = true;
+                        if (w_stk) span_loops[li].clobbers_stack = true;
+                    }
+                }
+                w_off += wex.base.len;
+                ++w_steps;
+            }
+        }
+    }
+
+    auto apply_spanning_loop_kills = [&](uint32_t cur_off) noexcept {
+        for (size_t li = 0u; li < span_loop_cnt; ++li) {
+            if (span_loops[li].applied || cur_off < span_loops[li].head_off) continue;
+            span_loops[li].applied = true;
+            const uint16_t mask = span_loops[li].gpr_mask;
+            const uint32_t head_rva = chunk_beg + span_loops[li].head_off;
+            for (size_t r = 0u; r < kNumGprs; ++r) {
+                if ((mask & (1u << r)) != 0u) {
+                    st.gpr[r] = AffineVal{};
+                    if (r == 5u) st.has_rbp_frame = false;
+                }
+            }
+            if (span_loops[li].clobbers_rsp) {
+                st.rsp_valid = false;
+                st.InvalidateAllStack();
+            } else if (span_loops[li].clobbers_stack) {
+                st.InvalidateAllStack();
+            }
+            for (size_t i = 0u; i < kMaxSnaps; ++i) {
+                if (!snaps[i].used || snaps[i].target_rva < head_rva) continue;
+                for (size_t r = 0u; r < kNumGprs; ++r) {
+                    if ((mask & (1u << r)) != 0u) {
+                        snaps[i].state.gpr[r] = AffineVal{};
+                        if (r == 5u) snaps[i].state.has_rbp_frame = false;
+                    }
+                }
+                if (span_loops[li].clobbers_rsp) {
+                    snaps[i].state.rsp_valid = false;
+                    snaps[i].state.InvalidateAllStack();
+                } else if (span_loops[li].clobbers_stack) {
+                    snaps[i].state.InvalidateAllStack();
+                }
+            }
+        }
+    };
+
     uint32_t off = 0u;
     size_t steps = 0u;
     bool dead_fallthrough = false;
     bool has_switch_state = false;
+    uint32_t switch_jmp_rva = 0u;
     AffineState switch_entry_state{};
-    const uint32_t target_off = q.target_insn_rva - chunk_beg;
+
+    auto can_restore_switch_at = [&](uint32_t cur_rva) noexcept -> bool {
+        return has_switch_state && cur_rva > switch_jmp_rva && (cur_rva - switch_jmp_rva) <= 4096u;
+    };
 
     while (off < target_off && steps < kMaxStepInsns) {
         const uint32_t cur_rva = chunk_beg + off;
         for (size_t i = 0; i < kMaxSnaps; ++i) {
             if (snaps[i].used && snaps[i].target_rva == cur_rva) {
+                if (has_switch_state && snaps[i].src_rva > switch_jmp_rva && snaps[i].merge_count >= 2u) {
+                    has_switch_state = false;
+                }
                 if (dead_fallthrough) {
                     st = snaps[i].state;
                     dead_fallthrough = false;
@@ -2826,6 +3055,7 @@ AffineSliceResult BoundedAffineSlicer::SliceAt(const PeView& pe, const AffineSli
                 break;
             }
         }
+        apply_spanning_loop_kills(off);
 
         const DecodedX64Ex ex = DecodeEx(code + off, static_cast<size_t>(span - off));
         if (ex.base.len == 0u) return res;
@@ -2835,15 +3065,15 @@ AffineSliceResult BoundedAffineSlicer::SliceAt(const PeView& pe, const AffineSli
                                   ((ex.map == 0u && ((ex.op == 0x90u && !ex.rex_b) || ex.op == 0xCCu)) ||
                                    (ex.map == 1u && ex.op == 0x1Fu))));
         if (dead_fallthrough && !is_padding) {
-            if (has_switch_state) {
+            if (can_restore_switch_at(cur_rva)) {
                 st = switch_entry_state;
             } else {
                 st = AffineState{};
+                has_switch_state = false;
             }
             dead_fallthrough = false;
         }
 
-        // Track forward intra-chunk branches up to target_insn_rva, and clobber on backward edges.
         if (!dead_fallthrough) {
             if (ex.base.is_rel8_branch && ex.base.imm_size == 1u) {
                 const int8_t rel8 = static_cast<int8_t>(code[off + ex.base.imm_off]);
@@ -2870,14 +3100,19 @@ AffineSliceResult BoundedAffineSlicer::SliceAt(const PeView& pe, const AffineSli
                 }
             } else if (!ex.is_vex && ex.map == 0u && ex.op == 0xFFu &&
                        (ex.modrm_reg == 4u || ex.modrm_reg == 5u)) {
-                // Indirect JMP (commonly a switch jump-table dispatch): preserve state for cases.
-                switch_entry_state = st;
-                has_switch_state = true;
+                if (ex.modrm_reg == 4u && !ex.base.has_rip_rel) {
+                    switch_entry_state = st;
+                    switch_jmp_rva = cur_rva;
+                    has_switch_state = true;
+                } else {
+                    has_switch_state = false;
+                }
                 dead_fallthrough = true;
-            } else if (!ex.is_vex && ex.map == 0u &&
-                       (ex.op == 0xC2u || ex.op == 0xC3u || ex.op == 0xCCu)) {
+            } else if (!ex.is_vex && ex.map == 0u && (ex.op == 0xC2u || ex.op == 0xC3u)) {
                 dead_fallthrough = true;
-            } else if (!ex.is_vex && ex.map == 1u && ex.op == 0x0Bu) {
+            } else if ((!ex.is_vex && ex.map == 0u && ex.op == 0xCCu) ||
+                       (!ex.is_vex && ex.map == 1u && ex.op == 0x0Bu)) {
+                has_switch_state = false;
                 dead_fallthrough = true;
             } else {
                 AffineVal prev_gpr[kNumGprs];
@@ -2918,9 +3153,11 @@ AffineSliceResult BoundedAffineSlicer::SliceAt(const PeView& pe, const AffineSli
 
     if (off != target_off) return res;
 
-    // Apply any branch snapshot landing right on target_insn_rva.
     for (size_t i = 0; i < kMaxSnaps; ++i) {
         if (snaps[i].used && snaps[i].target_rva == q.target_insn_rva) {
+            if (has_switch_state && snaps[i].src_rva > switch_jmp_rva && snaps[i].merge_count >= 2u) {
+                has_switch_state = false;
+            }
             if (dead_fallthrough) {
                 st = snaps[i].state;
                 dead_fallthrough = false;
@@ -2932,12 +3169,13 @@ AffineSliceResult BoundedAffineSlicer::SliceAt(const PeView& pe, const AffineSli
         }
     }
     if (dead_fallthrough) {
-        if (has_switch_state) {
+        if (can_restore_switch_at(q.target_insn_rva)) {
             st = switch_entry_state;
         } else {
             st = AffineState{};
         }
     }
+    apply_spanning_loop_kills(target_off);
 
     const DecodedX64Ex target_ex = DecodeEx(code + target_off, static_cast<size_t>(span - target_off));
     if (target_ex.base.len == 0u || !target_ex.is_mem) return res;

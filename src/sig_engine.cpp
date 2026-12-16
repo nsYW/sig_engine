@@ -111,6 +111,10 @@ bool SafeProbeHeaders(uintptr_t base,
         if (nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64) return false;
         if (nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return false;
 
+        const size_t opt_sz = nt->FileHeader.SizeOfOptionalHeader;
+        const size_t dd_off = offsetof(IMAGE_OPTIONAL_HEADER64, DataDirectory);
+        if (opt_sz < dd_off) return false;
+
         out_image_base    = nt->OptionalHeader.ImageBase;
         out_size_of_image = nt->OptionalHeader.SizeOfImage;
         out_timestamp     = nt->FileHeader.TimeDateStamp;
@@ -119,19 +123,23 @@ bool SafeProbeHeaders(uintptr_t base,
         out_sec_offset    = static_cast<uint32_t>(
             static_cast<size_t>(dos->e_lfanew) +
             offsetof(IMAGE_NT_HEADERS64, OptionalHeader) +
-            nt->FileHeader.SizeOfOptionalHeader);
+            opt_sz);
 
-        if (nt->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IMPORT) {
+        auto has_dir = [&](uint32_t idx) noexcept -> bool {
+            return nt->OptionalHeader.NumberOfRvaAndSizes > idx &&
+                   opt_sz >= dd_off + (static_cast<size_t>(idx) + 1u) * sizeof(IMAGE_DATA_DIRECTORY);
+        };
+        if (has_dir(IMAGE_DIRECTORY_ENTRY_IMPORT)) {
             const auto& imp = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
             out_import_rva = imp.VirtualAddress;
             out_import_sz  = imp.Size;
         }
-        if (nt->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT) {
+        if (has_dir(IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT)) {
             const auto& dimp = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT];
             out_delay_import_rva = dimp.VirtualAddress;
             out_delay_import_sz  = dimp.Size;
         }
-        if (nt->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION) {
+        if (has_dir(IMAGE_DIRECTORY_ENTRY_EXCEPTION)) {
             const auto& exc = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
             out_exc_rva = exc.VirtualAddress;
             out_exc_sz  = exc.Size;
@@ -2306,7 +2314,10 @@ bool BuildUnifiedCodeIndex(PeView& pe, bool allow_parallel) {
 
         auto it = std::lower_bound(
             pe.pdata_fns.begin(), pe.pdata_fns.end(), sec_va,
-            [](const RuntimeFn& fn, uint32_t key) noexcept { return fn.end_rva <= key; });
+            [](const RuntimeFn& fn, uint32_t key) noexcept { return fn.begin_rva < key; });
+        while (it != pe.pdata_fns.begin() && (it - 1)->end_rva > sec_va) {
+            --it;
+        }
 
         uint32_t cursor_off = 0u;
         for (; it != pe.pdata_fns.end() && it->begin_rva < sec_end_rva; ++it) {
