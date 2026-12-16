@@ -181,19 +181,36 @@ inline BodyContractDigest ComputeNormalizedBodyContract(const uint8_t* code,
                 ++out.disp_count;
             }
         }
-        // Also fold non-branch CMP / IMUL / loop-bound immediates (catches e.g. 78->79 stat count shifts).
+        // Also fold non-branch CMP / IMUL / MOV-imm constants (catches e.g. 78->79 stat count shifts).
         if (!ins.is_branch_or_call && ins.imm_size >= 1u && ins.imm_size <= 4u &&
+            ins.opcode_off < ins.len &&
             static_cast<size_t>(ins.imm_off) + ins.imm_size <= ins.len) {
-            const uint8_t op = code[pos + ins.opcode_off];
-            // 0x80/0x81/0x83 (ADD/SUB/CMP/AND/OR/XOR r/m, imm), 0x3C/0x3D (CMP al/eax, imm),
-            // 0x69/0x6B (IMUL), 0xC6/0xC7 (MOV r/m, imm)
-            if (op == 0x80u || op == 0x81u || op == 0x83u || op == 0x3Cu || op == 0x3Du ||
-                op == 0x69u || op == 0x6Bu) {
-                uint32_t imm_val = 0u;
-                std::memcpy(&imm_val, code + pos + ins.imm_off, ins.imm_size);
-                if (imm_val >= 0x10u && imm_val <= 0x4000u) {
-                    dh = detail::Fnv1aMixU32(dh, 0x80000000u | imm_val);
-                    ++out.disp_count;
+            bool is_map0 = true;
+            uint8_t rex = 0u;
+            for (uint8_t k = 0u; k < ins.opcode_off; ++k) {
+                const uint8_t pb = code[pos + k];
+                if (pb == 0x0Fu || pb == 0xC4u || pb == 0xC5u || pb == 0x62u) {
+                    is_map0 = false;
+                    break;
+                }
+                if ((pb & 0xF0u) == 0x40u) rex = pb;
+            }
+            if (is_map0) {
+                const uint8_t op = code[pos + ins.opcode_off];
+                // 0x80/0x81/0x83 (ALU r/m, imm), 0x3C/0x3D (CMP al/eax, imm),
+                // 0x69/0x6B (IMUL), 0xC6/0xC7 /0 (MOV r/m, imm), 0xB8..0xBF (non-REX.W MOV reg, imm)
+                const bool is_mov_rm = (op == 0xC6u || op == 0xC7u) &&
+                                       ins.modrm_off < ins.len &&
+                                       (((code[pos + ins.modrm_off] >> 3) & 7u) == 0u);
+                const bool is_mov_reg = (op >= 0xB8u && op <= 0xBFu) && ((rex & 0x08u) == 0u);
+                if (op == 0x80u || op == 0x81u || op == 0x83u || op == 0x3Cu || op == 0x3Du ||
+                    op == 0x69u || op == 0x6Bu || is_mov_rm || is_mov_reg) {
+                    uint32_t imm_val = 0u;
+                    std::memcpy(&imm_val, code + pos + ins.imm_off, ins.imm_size);
+                    if (imm_val >= 0x10u && imm_val <= 0x4000u) {
+                        dh = detail::Fnv1aMixU32(dh, 0x80000000u | imm_val);
+                        ++out.disp_count;
+                    }
                 }
             }
         }

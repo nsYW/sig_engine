@@ -223,6 +223,37 @@ inline uint16_t X64PairCommonness(uint8_t b0, uint8_t b1) noexcept {
     return score;
 }
 
+const uint16_t* SampleTextBigramFreq(const uint8_t* ptr,
+                                     uint32_t len,
+                                     size_t pat_count,
+                                     std::vector<uint16_t>& storage) {
+    if (!ptr || pat_count < 4u || len < 65536u) return nullptr;
+    storage.assign(65536u, 0u);
+    uint16_t* const fdst = storage.data();
+    static constexpr uint32_t kSampleWindows = 64u;
+    static constexpr uint32_t kWindowBytes   = 4096u;
+    if (len <= kSampleWindows * kWindowBytes) {
+        for (uint32_t j = 0u; j + 1u < len; ++j) {
+            const uint16_t k = static_cast<uint16_t>(
+                ptr[j] | (static_cast<uint16_t>(ptr[j + 1u]) << 8));
+            uint16_t& c = fdst[k];
+            c = static_cast<uint16_t>(c + (c != 0xFFFFu));
+        }
+    } else {
+        const uint32_t stride = (len - kWindowBytes) / (kSampleWindows - 1u);
+        for (uint32_t w = 0u; w < kSampleWindows; ++w) {
+            const uint8_t* const wp = ptr + static_cast<size_t>(w) * stride;
+            for (uint32_t j = 0u; j + 1u < kWindowBytes; ++j) {
+                const uint16_t k = static_cast<uint16_t>(
+                    wp[j] | (static_cast<uint16_t>(wp[j + 1u]) << 8));
+                uint16_t& c = fdst[k];
+                c = static_cast<uint16_t>(c + (c != 0xFFFFu));
+            }
+        }
+    }
+    return fdst;
+}
+
 bool PickBest2ByteAnchor(const uint8_t* bytes,
                          const uint8_t* mask,
                          size_t len,
@@ -1533,33 +1564,7 @@ void ScanPatternsTextImpl(const PeView& pe,
     std::vector<uint32_t> fallback_idx;
 
     std::vector<uint16_t> freq;
-    const uint16_t* freq_ptr = nullptr;
-    if (pat_count >= 4u && t_len >= 65536u) {
-        freq.assign(65536u, 0u);
-        uint16_t* const fdst = freq.data();
-        static constexpr uint32_t kSampleWindows = 64u;
-        static constexpr uint32_t kWindowBytes   = 4096u;
-        if (t_len <= kSampleWindows * kWindowBytes) {
-            for (uint32_t j = 0u; j + 1u < t_len; ++j) {
-                const uint16_t k = static_cast<uint16_t>(
-                    t_ptr[j] | (static_cast<uint16_t>(t_ptr[j + 1u]) << 8));
-                uint16_t& c = fdst[k];
-                c = static_cast<uint16_t>(c + (c != 0xFFFFu));
-            }
-        } else {
-            const uint32_t stride = (t_len - kWindowBytes) / (kSampleWindows - 1u);
-            for (uint32_t w = 0u; w < kSampleWindows; ++w) {
-                const uint8_t* const wp = t_ptr + static_cast<size_t>(w) * stride;
-                for (uint32_t j = 0u; j + 1u < kWindowBytes; ++j) {
-                    const uint16_t k = static_cast<uint16_t>(
-                        wp[j] | (static_cast<uint16_t>(wp[j + 1u]) << 8));
-                    uint16_t& c = fdst[k];
-                    c = static_cast<uint16_t>(c + (c != 0xFFFFu));
-                }
-            }
-        }
-        freq_ptr = fdst;
-    }
+    const uint16_t* freq_ptr = SampleTextBigramFreq(t_ptr, t_len, pat_count, freq);
 
     uint32_t max_pat_len = 0;
     size_t bucketed_count = 0;
@@ -3402,6 +3407,9 @@ void BatchByteAnchorScan(const PeView& pe,
     std::vector<uint8_t>  rare_byte(pat_count, 0u);
     std::vector<uint32_t> one_byte_idx;
 
+    std::vector<uint16_t> freq;
+    const uint16_t* freq_ptr = SampleTextBigramFreq(pe.text.ptr, text_sz, pat_count, freq);
+
     uint32_t max_pat_len = 0u;
     size_t bucketed_count = 0u;
     for (uint32_t i = 0u; i < static_cast<uint32_t>(pat_count); ++i) {
@@ -3412,7 +3420,7 @@ void BatchByteAnchorScan(const PeView& pe,
             continue;
         }
         uint16_t aoff = 0u;
-        if (!PickBest2ByteAnchor(p.bytes, nullptr, p.len, aoff)) {
+        if (!PickBest2ByteAnchor(p.bytes, nullptr, p.len, aoff, freq_ptr)) {
             one_byte_idx.push_back(i);
             continue;
         }

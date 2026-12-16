@@ -519,7 +519,6 @@ bool JoinAffineVal(AffineVal& dst, const AffineVal& src, bool is_back_edge) noex
             if ((adiff % dst.stride) == 0ULL) return false;
         } else if (is_back_edge && dst.stride == 0u && src.stride == 0u) {
             if (adiff >= 1ULL && adiff <= 4096ULL) {
-                dst.off[l] = (dst.off[l] < src.off[l]) ? dst.off[l] : src.off[l];
                 dst.stride = static_cast<uint32_t>(adiff);
                 return true;
             }
@@ -4768,8 +4767,18 @@ bool OverrideTable::LookupOff(const char* name, uint32_t& out_val) const noexcep
 
 bool OverrideTable::IsSubsystemForceDisabled(const char* name) const noexcept {
     if (!name || !name[0]) return false;
+    auto eq_icase = [](const char* a, const char* b) noexcept -> bool {
+        while (*a && *b) {
+            unsigned char ca = static_cast<unsigned char>(*a++);
+            unsigned char cb = static_cast<unsigned char>(*b++);
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca + ('a' - 'A'));
+            if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb + ('a' - 'A'));
+            if (ca != cb) return false;
+        }
+        return *a == '\0' && *b == '\0';
+    };
     for (const auto& s : force_disable_subsystems) {
-        if (std::strcmp(s.c_str(), name) == 0) return true;
+        if (eq_icase(s.c_str(), "all") || eq_icase(s.c_str(), name)) return true;
     }
     return false;
 }
