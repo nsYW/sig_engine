@@ -1840,6 +1840,315 @@ void MultiAobScanner::ScanBodyPatterns(const PeView& pe, std::vector<AobHitList>
     ScanPatternsTextImpl(pe, patterns_, true, out_hits);
 }
 
+AutoWildcardMask BuildAutoWildcardMask(const uint8_t* pat,
+                                       size_t len,
+                                       uint32_t min_fixed_bytes,
+                                       const uint8_t* existing_mask) noexcept {
+    AutoWildcardMask out{};
+    if (!pat || len == 0u || len > 0xFFFFu) return out;
+
+    try {
+        out.mask.assign(len, static_cast<uint8_t>(1u));
+        if (existing_mask) {
+            for (size_t i = 0u; i < len; ++i) {
+                out.mask[i] = existing_mask[i] ? static_cast<uint8_t>(1u) : static_cast<uint8_t>(0u);
+            }
+        }
+        out.total_bytes = static_cast<uint32_t>(len);
+
+        uint32_t newly_masked_bytes = 0u;
+        size_t off = 0u;
+        while (off < len) {
+            const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(pat + off, len - off);
+            if (ins.len == 0u || off + ins.len > len) break;
+
+            // Stop decoding if the caller's existing_mask already wildcards this instruction's opcode or ModRM.
+            if (existing_mask) {
+                if (existing_mask[off + ins.opcode_off] == 0u) break;
+                if (ins.modrm_off != 0u && existing_mask[off + ins.modrm_off] == 0u) break;
+            }
+
+            bool insn_masked = false;
+            auto mask_range = [&](size_t rel_beg, size_t rel_sz) noexcept {
+                if (rel_sz == 0u || rel_beg + rel_sz > ins.len) return;
+                for (size_t k = 0u; k < rel_sz; ++k) {
+                    uint8_t& m = out.mask[off + rel_beg + k];
+                    if (m != 0u) {
+                        m = 0u;
+                        ++newly_masked_bytes;
+                    }
+                    insn_masked = true;
+                }
+            };
+
+            // 1. Memory displacements (struct/stack disp8/disp32 and RIP-relative disp32).
+            if (ins.disp_size > 0u) {
+                mask_range(ins.disp_off, ins.disp_size);
+            }
+
+            // 2. Relative branch / call displacements (rel8, rel32 CALL/JMP/Jcc).
+            if (ins.imm_size > 0u) {
+                if (ins.is_rel8_branch ||
+                    ins.is_direct_call_rel32 ||
+                    ins.is_direct_jmp_rel32 ||
+                    ins.is_jcc_rel32) {
+                    mask_range(ins.imm_off, ins.imm_size);
+                } else if (ins.opcode_off > 0u && ins.modrm_off != 0u) {
+                    // 3. Stack-frame size immediates: sub/add rsp, imm8/imm32 (REX.W=1, REX.B=0).
+                    const uint8_t prev = pat[off + ins.opcode_off - 1u];
+                    const uint8_t op = pat[off + ins.opcode_off];
+                    const uint8_t modrm = pat[off + ins.modrm_off];
+                    if ((prev & 0xF9u) == 0x48u &&
+                        (op == 0x83u || op == 0x81u) &&
+                        (modrm == 0xECu || modrm == 0xC4u)) {
+                        mask_range(ins.imm_off, ins.imm_size);
+                    }
+                }
+            }
+
+            if (insn_masked) {
+                ++out.masked_insns;
+            }
+            off += ins.len;
+        }
+
+        uint32_t fixed = 0u;
+        for (uint8_t m : out.mask) {
+            if (m != 0u) ++fixed;
+        }
+        out.fixed_bytes = fixed;
+        out.usable = (newly_masked_bytes > 0u) &&
+                     (out.masked_insns > 0u) &&
+                     (fixed >= min_fixed_bytes) &&
+                     (static_cast<size_t>(fixed) * 2u >= len);
+        return out;
+    } catch (...) {
+        return AutoWildcardMask{};
+    }
+}
+
+namespace {
+
+AobHitList ScanSingleAutoWildcardPass(const PeView& pe,
+                                      const uint8_t* pat,
+                                      const uint8_t* mask,
+                                      size_t len,
+                                      AutoWildcardScanMode mode) {
+    AobHitList hit{};
+    if (!pe.valid || !pat || !mask || len == 0u || len > 0xFFFFu) return hit;
+
+    if (mode == AutoWildcardScanMode::EntryFirstThenText) {
+        MultiAobScanner scanner;
+        scanner.AddPattern(0u, pat, mask, static_cast<uint16_t>(len));
+        std::vector<AobHitList> hits;
+        scanner.ScanEntryPatterns(pe, hits);
+        if (!hits.empty()) hit = hits[0];
+        return hit;
+    }
+
+    AobPattern p{};
+    p.id = 0u;
+    p.bytes = pat;
+    p.mask = mask;
+    p.len = static_cast<uint16_t>(len);
+    ComputeBestAnchor(mask, len, p.anchor_off, p.anchor_len);
+    if (p.anchor_len == 0u) return hit;
+
+    if (mode == AutoWildcardScanMode::PrimaryFnRva) {
+        ScanTextLinear(pe, p, [&](uint32_t hit_rva) {
+            uint32_t prim = 0u, cb = 0u, ce = 0u;
+            if (pe.LookupPrimaryFunction(hit_rva, prim, cb, ce)) {
+                RecordHit(hit, prim);
+                return hit.hit_count <= 1u;
+            }
+            return true;
+        });
+    } else {
+        ScanTextLinear(pe, p, [&](uint32_t hit_rva) {
+            RecordHit(hit, hit_rva);
+            return hit.hit_count <= 1u;
+        });
+    }
+    return hit;
+}
+
+void RunModeBatchScan(const PeView& pe,
+                      const std::vector<AobPattern>& pats,
+                      AutoWildcardScanMode mode,
+                      std::vector<AobHitList>& out_hits) {
+    if (mode == AutoWildcardScanMode::EntryFirstThenText) {
+        MultiAobScanner scanner;
+        scanner.Reserve(pats.size());
+        for (const auto& p : pats) {
+            scanner.AddPattern(p.id, p.bytes, p.mask, p.len);
+        }
+        scanner.ScanEntryPatterns(pe, out_hits);
+        return;
+    }
+    const bool map_to_primary = (mode == AutoWildcardScanMode::PrimaryFnRva);
+    ScanPatternsTextImpl(pe, pats, map_to_primary, out_hits);
+}
+
+} // namespace
+
+uint32_t FindUniqueAutoWildcard(const PeView& pe,
+                                const uint8_t* pat,
+                                size_t len,
+                                const uint8_t* existing_mask,
+                                bool* out_used_fallback,
+                                AutoWildcardScanMode mode,
+                                uint32_t min_fixed_bytes) noexcept {
+    if (out_used_fallback) *out_used_fallback = false;
+    if (!pe.valid || !pat || len == 0u || len > 0xFFFFu) return 0u;
+
+    try {
+        std::vector<uint8_t> exact_mask;
+        const uint8_t* pass1_mask = existing_mask;
+        if (!pass1_mask) {
+            exact_mask.assign(len, static_cast<uint8_t>(1u));
+            pass1_mask = exact_mask.data();
+        }
+
+        const AobHitList h1 = ScanSingleAutoWildcardPass(pe, pat, pass1_mask, len, mode);
+        if (h1.hit_count == 1u) {
+            return h1.first_rva;
+        }
+        if (h1.hit_count > 1u) {
+            // Already ambiguous before wildcarding; never relax further.
+            return 0u;
+        }
+
+        const AutoWildcardMask awm = BuildAutoWildcardMask(pat, len, min_fixed_bytes, existing_mask);
+        if (!awm.usable) return 0u;
+
+        const AobHitList h2 = ScanSingleAutoWildcardPass(pe, pat, awm.mask.data(), len, mode);
+        if (h2.hit_count == 1u) {
+            if (out_used_fallback) *out_used_fallback = true;
+            return h2.first_rva;
+        }
+        return 0u;
+    } catch (...) {
+        return 0u;
+    }
+}
+
+size_t BatchResolveAutoWildcardMisses(const PeView& pe,
+                                      AutoWildcardBatchItem* items,
+                                      size_t count,
+                                      AutoWildcardScanMode mode,
+                                      uint32_t min_fixed_bytes) noexcept {
+    if (!pe.valid || !items || count == 0u) return 0u;
+
+    try {
+        std::vector<size_t> miss_indices;
+        std::vector<AutoWildcardMask> masks;
+        miss_indices.reserve(count);
+        masks.reserve(count);
+
+        for (size_t i = 0u; i < count; ++i) {
+            const auto& it = items[i];
+            if (it.hit_count != 0u || !it.pat || it.len == 0u || it.len > 0xFFFFu) continue;
+            AutoWildcardMask awm = BuildAutoWildcardMask(it.pat, it.len, min_fixed_bytes, it.existing_mask);
+            if (!awm.usable) continue;
+            miss_indices.push_back(i);
+            masks.push_back(std::move(awm));
+        }
+        if (miss_indices.empty()) return 0u;
+
+        std::vector<AobPattern> pats;
+        pats.reserve(miss_indices.size());
+        for (size_t k = 0u; k < miss_indices.size(); ++k) {
+            const size_t idx = miss_indices[k];
+            AobPattern p{};
+            p.id = static_cast<uint32_t>(k);
+            p.bytes = items[idx].pat;
+            p.mask = masks[k].mask.data();
+            p.len = static_cast<uint16_t>(items[idx].len);
+            ComputeBestAnchor(p.mask, p.len, p.anchor_off, p.anchor_len);
+            pats.push_back(p);
+        }
+
+        std::vector<AobHitList> hits;
+        RunModeBatchScan(pe, pats, mode, hits);
+
+        size_t rescued = 0u;
+        for (size_t k = 0u; k < miss_indices.size() && k < hits.size(); ++k) {
+            AutoWildcardBatchItem& dst = items[miss_indices[k]];
+            dst.hit_count = hits[k].hit_count;
+            if (hits[k].hit_count == 1u) {
+                dst.hit_rva = hits[k].first_rva;
+                dst.used_fallback = true;
+                ++rescued;
+            } else {
+                dst.hit_rva = 0u;
+                dst.used_fallback = false;
+            }
+        }
+        return rescued;
+    } catch (...) {
+        return 0u;
+    }
+}
+
+size_t BatchResolveExactThenAutoWildcard(const PeView& pe,
+                                         AutoWildcardBatchItem* items,
+                                         size_t count,
+                                         AutoWildcardScanMode mode,
+                                         uint32_t min_fixed_bytes) noexcept {
+    if (!pe.valid || !items || count == 0u) return 0u;
+
+    try {
+        size_t max_exact_len = 0u;
+        for (size_t i = 0u; i < count; ++i) {
+            items[i].hit_rva = 0u;
+            items[i].hit_count = 0u;
+            items[i].used_fallback = false;
+            if (items[i].pat && !items[i].existing_mask && items[i].len <= 0xFFFFu && items[i].len > max_exact_len) {
+                max_exact_len = items[i].len;
+            }
+        }
+
+        std::vector<uint8_t> ones_mask(max_exact_len, static_cast<uint8_t>(1u));
+        std::vector<AobPattern> pats;
+        std::vector<size_t> pat_to_item;
+        pats.reserve(count);
+        pat_to_item.reserve(count);
+
+        for (size_t i = 0u; i < count; ++i) {
+            const auto& it = items[i];
+            if (!it.pat || it.len == 0u || it.len > 0xFFFFu) continue;
+            AobPattern p{};
+            p.id = static_cast<uint32_t>(pats.size());
+            p.bytes = it.pat;
+            p.mask = it.existing_mask ? it.existing_mask : ones_mask.data();
+            p.len = static_cast<uint16_t>(it.len);
+            ComputeBestAnchor(p.mask, p.len, p.anchor_off, p.anchor_len);
+            pats.push_back(p);
+            pat_to_item.push_back(i);
+        }
+        if (pats.empty()) return 0u;
+
+        std::vector<AobHitList> hits;
+        RunModeBatchScan(pe, pats, mode, hits);
+
+        bool any_miss = false;
+        for (size_t k = 0u; k < pat_to_item.size() && k < hits.size(); ++k) {
+            AutoWildcardBatchItem& dst = items[pat_to_item[k]];
+            dst.hit_count = hits[k].hit_count;
+            if (hits[k].hit_count == 1u) {
+                dst.hit_rva = hits[k].first_rva;
+            } else if (hits[k].hit_count == 0u) {
+                any_miss = true;
+            }
+        }
+        if (!any_miss) return 0u;
+
+        return BatchResolveAutoWildcardMisses(pe, items, count, mode, min_fixed_bytes);
+    } catch (...) {
+        return 0u;
+    }
+}
+
 size_t ScanScopedAob(const PeView& pe,
                      uint32_t fn_begin,
                      uint32_t fn_end,

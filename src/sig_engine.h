@@ -260,6 +260,66 @@ struct AobHitList {
     uint32_t second_rva = 0;
 };
 
+enum class AutoWildcardScanMode : uint8_t {
+    TextExactRva       = 0,
+    PrimaryFnRva       = 1,
+    EntryFirstThenText = 2,
+};
+
+struct AutoWildcardMask {
+    std::vector<uint8_t> mask;
+    uint32_t             fixed_bytes  = 0u;
+    uint32_t             total_bytes  = 0u;
+    uint32_t             masked_insns = 0u;
+    bool                 usable       = false;
+};
+
+// Decodes x86-64 instructions across pat[0..len) and wildcards patch-volatile bytes:
+//   - memory displacements (disp8/disp32, including RIP-relative globals)
+//   - stack-frame size immediates (sub/add rsp, imm8/imm32)
+//   - relative branch/call displacements (rel8, rel32 CALL/JMP/Jcc)
+// Preserves any existing 0-wildcards in existing_mask (when non-null).
+// usable is true iff >= 1 new byte was masked, fixed_bytes >= min_fixed_bytes, and fixed_bytes * 2 >= len.
+AutoWildcardMask BuildAutoWildcardMask(const uint8_t* pat,
+                                       size_t len,
+                                       uint32_t min_fixed_bytes = 8u,
+                                       const uint8_t* existing_mask = nullptr) noexcept;
+
+// Exact-first single-pattern resolver: tries exact (or existing_mask) scan first (zero overhead on unchanged
+// builds); ONLY on 0 hits builds AutoWildcardMask and requires strictly unique (== 1) match.
+uint32_t FindUniqueAutoWildcard(const PeView& pe,
+                                const uint8_t* pat,
+                                size_t len,
+                                const uint8_t* existing_mask = nullptr,
+                                bool* out_used_fallback = nullptr,
+                                AutoWildcardScanMode mode = AutoWildcardScanMode::TextExactRva,
+                                uint32_t min_fixed_bytes = 8u) noexcept;
+
+struct AutoWildcardBatchItem {
+    const uint8_t* pat           = nullptr;
+    const uint8_t* existing_mask = nullptr; // optional: nullptr means exact bytes
+    size_t         len           = 0u;
+    uint32_t       hit_rva       = 0u;      // non-zero iff hit_count == 1
+    uint32_t       hit_count     = 0u;      // 0 = miss, 1 = unique, >=2 = ambiguous
+    bool           used_fallback = false;   // true iff rescued by AutoWildcard fallback
+};
+
+// Runs AutoWildcard fallback in a single parallel MultiAobScanner pass ONLY for items with hit_count == 0.
+// Enforces strict uniqueness (== 1). Returns the number of items rescued.
+size_t BatchResolveAutoWildcardMisses(const PeView& pe,
+                                      AutoWildcardBatchItem* items,
+                                      size_t count,
+                                      AutoWildcardScanMode mode = AutoWildcardScanMode::TextExactRva,
+                                      uint32_t min_fixed_bytes = 8u) noexcept;
+
+// Pass 1: exact/existing_mask batch scan. Pass 2 (only if any hit_count == 0): AutoWildcard fallback.
+// Returns the number of items rescued by fallback (0 on unchanged binaries).
+size_t BatchResolveExactThenAutoWildcard(const PeView& pe,
+                                         AutoWildcardBatchItem* items,
+                                         size_t count,
+                                         AutoWildcardScanMode mode = AutoWildcardScanMode::TextExactRva,
+                                         uint32_t min_fixed_bytes = 8u) noexcept;
+
 class MultiAobScanner {
 public:
     void Clear();
