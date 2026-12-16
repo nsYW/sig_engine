@@ -1862,7 +1862,6 @@ AutoWildcardMask BuildAutoWildcardMask(const uint8_t* pat,
             const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(pat + off, len - off);
             if (ins.len == 0u || off + ins.len > len) break;
 
-            // Stop decoding if the caller's existing_mask already wildcards this instruction's opcode or ModRM.
             if (existing_mask) {
                 if (existing_mask[off + ins.opcode_off] == 0u) break;
                 if (ins.modrm_off != 0u && existing_mask[off + ins.modrm_off] == 0u) break;
@@ -1881,12 +1880,10 @@ AutoWildcardMask BuildAutoWildcardMask(const uint8_t* pat,
                 }
             };
 
-            // 1. Memory displacements (struct/stack disp8/disp32 and RIP-relative disp32).
             if (ins.disp_size > 0u) {
                 mask_range(ins.disp_off, ins.disp_size);
             }
 
-            // 2. Relative branch / call displacements (rel8, rel32 CALL/JMP/Jcc).
             if (ins.imm_size > 0u) {
                 if (ins.is_rel8_branch ||
                     ins.is_direct_call_rel32 ||
@@ -1894,7 +1891,6 @@ AutoWildcardMask BuildAutoWildcardMask(const uint8_t* pat,
                     ins.is_jcc_rel32) {
                     mask_range(ins.imm_off, ins.imm_size);
                 } else if (ins.opcode_off > 0u && ins.modrm_off != 0u) {
-                    // 3. Stack-frame size immediates: sub/add rsp, imm8/imm32 (REX.W=1, REX.B=0).
                     const uint8_t prev = pat[off + ins.opcode_off - 1u];
                     const uint8_t op = pat[off + ins.opcode_off];
                     const uint8_t modrm = pat[off + ins.modrm_off];
@@ -1989,7 +1985,7 @@ void RunModeBatchScan(const PeView& pe,
     ScanPatternsTextImpl(pe, pats, map_to_primary, out_hits);
 }
 
-} // namespace
+}
 
 uint32_t FindUniqueAutoWildcard(const PeView& pe,
                                 const uint8_t* pat,
@@ -2014,7 +2010,6 @@ uint32_t FindUniqueAutoWildcard(const PeView& pe,
             return h1.first_rva;
         }
         if (h1.hit_count > 1u) {
-            // Already ambiguous before wildcarding; never relax further.
             return 0u;
         }
 
