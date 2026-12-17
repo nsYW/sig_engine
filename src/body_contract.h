@@ -170,16 +170,24 @@ inline BodyContractDigest ComputeNormalizedBodyContract(const uint8_t* code,
             norm[ins.imm_off] = 0u;
         }
         if (fn_rva != 0u && !ins.has_rip_rel && ins.disp_size == 4u &&
-            ins.modrm_off < ins.len && ins.disp_off == ins.modrm_off + 2u &&
-            (code[pos + ins.modrm_off] & 7u) == 4u) {
-            const uint32_t d32 = static_cast<uint32_t>(ins.disp32);
-            if (d32 > fn_rva + static_cast<uint32_t>(pos) &&
+            ins.modrm_off + 1u < ins.len && ins.disp_off == ins.modrm_off + 2u &&
+            (code[pos + ins.modrm_off] & 7u) == 4u && ins.base_reg != 4u) {
+            const uint8_t  sib       = code[pos + ins.modrm_off + 1u];
+            const uint8_t  sib_scale = static_cast<uint8_t>((sib >> 6) & 3u);
+            const uint8_t  sib_index = static_cast<uint8_t>((sib >> 3) & 7u);
+            const uint32_t d32       = static_cast<uint32_t>(ins.disp32);
+            if (sib_index != 4u &&
+                d32 > fn_rva + static_cast<uint32_t>(pos) &&
                 d32 < fn_rva + static_cast<uint32_t>(effective_len)) {
-                bool is_embedded_tbl = (d32 >= 0x10000u);
-                if (!is_embedded_tbl && (d32 - fn_rva) + 4u <= effective_len) {
-                    uint32_t first_tgt = 0u;
-                    std::memcpy(&first_tgt, code + (d32 - fn_rva), 4u);
-                    is_embedded_tbl = (first_tgt >= fn_rva && first_tgt < d32);
+                bool is_embedded_tbl = false;
+                if (sib_scale == 2u) {
+                    if ((d32 - fn_rva) + 4u <= effective_len) {
+                        uint32_t first_tgt = 0u;
+                        std::memcpy(&first_tgt, code + (d32 - fn_rva), 4u);
+                        is_embedded_tbl = (first_tgt >= fn_rva && first_tgt < d32);
+                    }
+                } else if (sib_scale == 0u) {
+                    is_embedded_tbl = (d32 >= 0x10000u);
                 }
                 if (is_embedded_tbl) {
                     effective_len = static_cast<size_t>(d32 - fn_rva);
