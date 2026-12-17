@@ -166,6 +166,10 @@ bool SafeReadBoundedStrEq(const PeView& pe,
 }
 
 inline bool MatchAobAt(const uint8_t* buf, const uint8_t* pat, const uint8_t* msk, size_t len) {
+    if (!buf || !pat || len == 0) return false;
+    if (!msk) {
+        return std::memcmp(buf, pat, len) == 0;
+    }
     for (size_t i = 0; i < len; ++i) {
         if (msk[i] && buf[i] != pat[i]) return false;
     }
@@ -444,9 +448,10 @@ void PickRareProbeOffsets(const uint8_t* pat, const uint8_t* msk, size_t len,
                           size_t& out_rare1, size_t& out_rare2) {
     out_rare1 = 0;
     out_rare2 = 0;
+    if (!pat || len == 0) return;
     uint8_t best1 = 255, best2 = 255;
     for (size_t i = 0; i < len; ++i) {
-        if (!msk[i]) continue;
+        if (msk && !msk[i]) continue;
         const uint8_t sc = X64ByteCommonness(pat[i]);
         if (sc < best1) {
             best2 = best1; out_rare2 = out_rare1;
@@ -463,7 +468,7 @@ void ScanTextLinear(const PeView& pe, const AobPattern& p, OnHitFn&& on_hit) {
     const uint8_t* t_ptr = pe.text.ptr;
     const uint32_t t_va  = pe.text.va;
     const uint32_t t_len = pe.text.SpanSize();
-    if (p.len == 0 || p.anchor_len == 0 || p.len > t_len) return;
+    if (!t_ptr || !p.bytes || p.len == 0 || p.anchor_len == 0 || p.len > t_len) return;
 
     size_t r1 = 0, r2 = 0;
     PickRareProbeOffsets(p.bytes, p.mask, p.len, r1, r2);
@@ -854,6 +859,16 @@ struct CacheHeader {
 }
 
 void ComputeBestAnchor(const uint8_t* mask, size_t len, uint8_t& out_off, uint8_t& out_len) {
+    if (len == 0) {
+        out_off = 0u;
+        out_len = 0u;
+        return;
+    }
+    if (!mask) {
+        out_off = 0u;
+        out_len = static_cast<uint8_t>(len > 255u ? 255u : len);
+        return;
+    }
     size_t best_off = 0, best_len = 0;
     size_t cur_off = 0, cur_len = 0;
     for (size_t i = 0; i < len; ++i) {
@@ -876,6 +891,7 @@ void ComputeBestAnchor(const uint8_t* mask, size_t len, uint8_t& out_off, uint8_
 }
 
 uint64_t Fnv1a64(const void* data, size_t len, uint64_t seed) {
+    if (!data || len == 0) return seed;
     const auto* p = static_cast<const uint8_t*>(data);
     uint64_t h = seed;
     for (size_t i = 0; i < len; ++i) {
@@ -1526,6 +1542,7 @@ void MultiAobScanner::Clear() { patterns_.clear(); }
 void MultiAobScanner::Reserve(size_t n) { patterns_.reserve(n); }
 
 void MultiAobScanner::AddPattern(uint32_t id, const uint8_t* bytes, const uint8_t* mask, uint16_t len) {
+    if (!bytes || len == 0u) return;
     AobPattern p{};
     p.id = id;
     p.bytes = bytes;
@@ -1570,7 +1587,7 @@ void ScanPatternsTextImpl(const PeView& pe,
     size_t bucketed_count = 0;
     for (uint32_t i = 0; i < static_cast<uint32_t>(pat_count); ++i) {
         const auto& p = pats[i];
-        if (p.len == 0 || p.anchor_len == 0 || p.len > t_len) continue;
+        if (!p.bytes || p.len == 0 || p.anchor_len == 0 || p.len > t_len) continue;
         uint16_t aoff = 0u;
         if (!PickBest2ByteAnchor(p.bytes, p.mask, p.len, aoff, freq_ptr)) {
             fallback_idx.push_back(i);
@@ -1778,7 +1795,8 @@ size_t MultiAobScanner::ScanEntryPatterns(const PeView& pe, std::vector<AobHitLi
 
     for (uint32_t i = 0; i < static_cast<uint32_t>(pat_count); ++i) {
         const auto& p = patterns_[i];
-        if (p.len >= 2 && p.mask[0] != 0 && p.mask[1] != 0) {
+        if (!p.bytes || p.len == 0u) continue;
+        if (p.len >= 2 && (!p.mask || (p.mask[0] != 0 && p.mask[1] != 0))) {
             const uint16_t key = static_cast<uint16_t>(p.bytes[0] | (static_cast<uint16_t>(p.bytes[1]) << 8));
             next[i] = head[key];
             head[key] = i;
@@ -1990,7 +2008,7 @@ AobHitList ScanSingleAutoWildcardPass(const PeView& pe,
                                       size_t len,
                                       AutoWildcardScanMode mode) {
     AobHitList hit{};
-    if (!pe.valid || !pat || !mask || len == 0u || len > 0xFFFFu) return hit;
+    if (!pe.valid || !pat || len == 0u || len > 0xFFFFu) return hit;
 
     if (mode == AutoWildcardScanMode::EntryFirstThenText) {
         MultiAobScanner scanner;
@@ -2211,7 +2229,7 @@ size_t ScanScopedAob(const PeView& pe,
                      size_t pat_len,
                      uint32_t* out_hits,
                      size_t max_hits) {
-    if (!pe.valid || !pat || !mask || pat_len == 0 || fn_end <= fn_begin) return 0;
+    if (!pe.valid || !pat || pat_len == 0 || fn_end <= fn_begin) return 0;
     if (!pe.text.ContainsRva(fn_begin, fn_end - fn_begin)) return 0;
     if (fn_end - fn_begin < pat_len) return 0;
 
@@ -3921,17 +3939,27 @@ uint32_t FastFindUniqueRaw(const PeView& pe,
         std::vector<uint32_t> firsts(nthreads, 0u);
         std::vector<uint32_t> cnts(nthreads, 0u);
         std::vector<std::thread> workers;
-        workers.reserve(nthreads - 1u);
+        unsigned spawned = 0u;
         const uint64_t total_starts = static_cast<uint64_t>(max_start) + 1u;
-        for (unsigned t = 1u; t < nthreads; ++t) {
-            const uint32_t b = static_cast<uint32_t>((total_starts * t) / nthreads);
-            const uint32_t e = static_cast<uint32_t>((total_starts * (t + 1u)) / nthreads);
-            workers.emplace_back([&, t, b, e]() {
-                if (b < e) scan_range(b, e - 1u, firsts[t], cnts[t]);
-            });
+        try {
+            workers.reserve(nthreads - 1u);
+            for (unsigned t = 1u; t < nthreads; ++t) {
+                const uint32_t b = static_cast<uint32_t>((total_starts * t) / nthreads);
+                const uint32_t e = static_cast<uint32_t>((total_starts * (t + 1u)) / nthreads);
+                workers.emplace_back([&, t, b, e]() {
+                    if (b < e) scan_range(b, e - 1u, firsts[t], cnts[t]);
+                });
+                ++spawned;
+            }
+        } catch (...) {
         }
         const uint32_t e0 = static_cast<uint32_t>(total_starts / nthreads);
         if (e0 > 0u) scan_range(0u, e0 - 1u, firsts[0], cnts[0]);
+        for (unsigned t = spawned + 1u; t < nthreads; ++t) {
+            const uint32_t b = static_cast<uint32_t>((total_starts * t) / nthreads);
+            const uint32_t e = static_cast<uint32_t>((total_starts * (t + 1u)) / nthreads);
+            if (b < e) scan_range(b, e - 1u, firsts[t], cnts[t]);
+        }
         for (auto& w : workers) {
             if (w.joinable()) w.join();
         }
@@ -4079,9 +4107,12 @@ void ParallelRawAobCache::ScanParallel(const PeView& pe) {
         worker();
     } else {
         std::vector<std::thread> threads;
-        threads.reserve(nthreads - 1u);
-        for (unsigned t = 1u; t < nthreads; ++t) {
-            threads.emplace_back(worker);
+        try {
+            threads.reserve(nthreads - 1u);
+            for (unsigned t = 1u; t < nthreads; ++t) {
+                threads.emplace_back(worker);
+            }
+        } catch (...) {
         }
         worker();
         for (auto& th : threads) {

@@ -5016,6 +5016,23 @@ bool RvaDiskCache::SaveWithAnchors(const DiskCacheConfig& cfg,
     if (fp.size_of_image == 0u || fp.header_sha256.IsZero()) return false;
     if (extra_bytes > 0u && !extra_blob) return false;
     if (anchors.empty() || anchors.size() > 4096u) return false;
+    if (rvas.size() > 0xFFFFFFFFu || offs.size() > 0xFFFFFFFFu) return false;
+
+    static constexpr uint64_t kMaxCacheBytes = 64ULL * 1024ULL * 1024ULL;
+    const uint64_t rva_bytes_64 = static_cast<uint64_t>(rvas.size()) * sizeof(uint32_t);
+    const uint64_t off_bytes_64 = static_cast<uint64_t>(offs.size()) * sizeof(uint32_t);
+    const uint64_t extra_bytes_64 = static_cast<uint64_t>(extra_bytes);
+    const uint64_t anchor_bytes_64 = static_cast<uint64_t>(anchors.size()) * sizeof(CacheAnchorDisk);
+    if (rva_bytes_64 > kMaxCacheBytes ||
+        off_bytes_64 > kMaxCacheBytes ||
+        extra_bytes_64 > kMaxCacheBytes ||
+        anchor_bytes_64 > kMaxCacheBytes) {
+        return false;
+    }
+    const uint64_t total_bytes_64 =
+        static_cast<uint64_t>(sizeof(CacheHeaderV4)) +
+        rva_bytes_64 + off_bytes_64 + extra_bytes_64 + anchor_bytes_64;
+    if (total_bytes_64 > kMaxCacheBytes) return false;
 
     for (const auto& a : anchors) {
         if (a.len == 0u || a.len > 16u) return false;
@@ -5030,14 +5047,11 @@ bool RvaDiskCache::SaveWithAnchors(const DiskCacheConfig& cfg,
                  static_cast<unsigned long>(GetCurrentProcessId()),
                  static_cast<unsigned long>(GetCurrentThreadId()));
 
-    const size_t rva_bytes = rvas.size() * sizeof(uint32_t);
-    const size_t off_bytes = offs.size() * sizeof(uint32_t);
-    const size_t anchor_bytes = anchors.size() * sizeof(CacheAnchorDisk);
-    const size_t payload_sz = rva_bytes + off_bytes + static_cast<size_t>(extra_bytes) + anchor_bytes;
-    static constexpr size_t kMaxCacheBytes = 64u * 1024u * 1024u;
-    if (sizeof(CacheHeaderV4) + payload_sz > kMaxCacheBytes) return false;
+    const size_t rva_bytes = static_cast<size_t>(rva_bytes_64);
+    const size_t off_bytes = static_cast<size_t>(off_bytes_64);
+    const size_t total_bytes = static_cast<size_t>(total_bytes_64);
 
-    std::vector<uint8_t> buf(sizeof(CacheHeaderV4) + payload_sz, 0u);
+    std::vector<uint8_t> buf(total_bytes, 0u);
     uint8_t* payload = buf.data() + sizeof(CacheHeaderV4);
     if (!rvas.empty()) std::memcpy(payload, rvas.data(), rva_bytes);
     if (!offs.empty()) std::memcpy(payload + rva_bytes, offs.data(), off_bytes);
