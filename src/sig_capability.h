@@ -23,7 +23,7 @@ enum class DeterminismProof : uint8_t {
     BitExact                 = 0u,
     IoOnlyChecksumNeutral    = 1u,
     VisualOnlyRenderIsolated = 2u,
-    SinglePlayerOnly         = 3u, // MUST declare mp_safe == false
+    SinglePlayerOnly         = 3u,
 };
 
 inline constexpr bool IsValidCapability(EngineCapability cap) noexcept {
@@ -145,7 +145,6 @@ struct AnchorContract {
         return name != nullptr && name[0] != '\0';
     }
 
-    // Fail-closed: SinglePlayerOnly proof MUST declare mp_safe == false.
     constexpr bool IsValid() const noexcept {
         if (!IsValidCapability(capability) || !IsValidDeterminismProof(proof)) {
             return false;
@@ -198,7 +197,6 @@ struct CapabilityBucket {
     }
 };
 
-// Zero-allocation, Loader-Lock-safe anchor resolution & safety rollup.
 struct CapabilityAuditSummary {
     std::array<CapabilityBucket, kEngineCapabilityCount> buckets{};
     uint32_t total_anchors          = 0u;
@@ -363,4 +361,4 @@ private:
     }
 };
 
-} // namespace sig_engine
+}

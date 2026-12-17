@@ -37,7 +37,7 @@ struct StructFieldSpec {
     uint32_t          max_valid    = 0x20000u;
     bool              required     = true;
     uint8_t           anchor_count = 0;
-    uint8_t           min_agreed   = 0; // 0 => auto: 2 when anchor_count >= 2, else 1
+    uint8_t           min_agreed   = 0;
     StructFieldAnchor anchors[kMaxAnchors]{};
 };
 

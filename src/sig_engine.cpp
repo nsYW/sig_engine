@@ -569,8 +569,7 @@ const uint8_t* RefineSuffixStart(const uint8_t* rdata_ptr,
     const uint8_t* const full_end = hit + suffix_len;
 
     if (!stopped_at_non_nul) {
-        // Guard against power-of-2 float constants ending in 00 00 <printable> (e.g. 0.5f = 00 00 00 3F)
-        // placed immediately before a 4-byte-aligned drive path "[A-Za-z]:\" or "[A-Za-z]:/".
+        // Guard against float constants (e.g. 0.5f = 00 00 00 3F) abutting 4B-aligned drive paths.
         const uint32_t start_rva = rdata_va + static_cast<uint32_t>(str_start - rdata_ptr);
         const uint32_t misalign = start_rva & 3u;
         if (misalign != 0u &&
@@ -606,7 +605,6 @@ const uint8_t* RefineSuffixStart(const uint8_t* rdata_ptr,
         }
     }
 
-    // Drop float-tail noise bytes (e.g. '?' from 1.0f = 00 00 80 3F) before 4-byte alignment.
     const uint8_t* p = str_start;
     const uint32_t start_rva = rdata_va + static_cast<uint32_t>(str_start - rdata_ptr);
     const uint32_t misalign = start_rva & 3u;
@@ -618,7 +616,6 @@ const uint8_t* RefineSuffixStart(const uint8_t* rdata_ptr,
                 p = q + 1;
             }
         }
-        // Drop single-byte alphanumeric float tail at 4k+3 (e.g. 16.0f = 00 00 80 41 'A') before aligned start.
         if (p == str_start && misalign == 3u && next_a4 <= hit && IsPathOrIdentStart(*next_a4)) {
             p = next_a4;
         }
@@ -777,8 +774,7 @@ bool VerifyRipXref(const PeView& pe,
     const uint32_t max_back = ((pos - win_floor) < 10u) ? (pos - win_floor) : 10u;
     if (!in_fn && pos > win_floor && t_ptr[pos - 1u] == 0xFFu &&
         (t_ptr[pos] == 0x25u || t_ptr[pos] == 0x15u)) {
-        // Standalone thunk (!in_pdata): allow only FF 25/15 (back=1) or REX.W 48 FF 25/15 (back=2),
-        // never absorbing adjacent thunk tail bytes (66/F2/2E or previous 6B thunk disp32 tail).
+        // Standalone thunk (!in_pdata): allow only FF 25/15 or 48 FF 25/15 without absorbing adjacent thunk tails.
         uint32_t best_off = pos - 1u;
         const sig_x64::InsnInfo ins1 = sig_x64::DecodeInsn(t_ptr + best_off, limit_end - best_off);
         uint8_t op = 0;
@@ -807,7 +803,6 @@ bool VerifyRipXref(const PeView& pe,
         return false;
     }
 
-    // Ascending prefix scan (1..max_back) so adjacent tail bytes are not greedily absorbed.
     for (uint32_t back = 1u; back <= max_back; ++back) {
         const uint32_t cand_off = pos - back;
         const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(t_ptr + cand_off, limit_end - cand_off);
@@ -1105,8 +1100,6 @@ bool PeView::InitFromMappedImage(uintptr_t module_base, bool is_live_relocated) 
         return false;
     };
 
-    // Pre-validate readable virtual-memory ranges once per protection region (live images)
-    // or directly via image bounds (!is_live_relocated) to avoid per-entry SEH frames.
     std::vector<RvaRange> readable_ranges;
     if (is_live_relocated) {
         readable_ranges.reserve(16u);
@@ -1177,7 +1170,7 @@ bool PeView::InitFromMappedImage(uintptr_t module_base, bool is_live_relocated) 
             const uint8_t version = static_cast<uint8_t>(ver_flags & 0x07u);
             const uint8_t flags = static_cast<uint8_t>((ver_flags >> 3) & 0x1Fu);
             if (version != 1u && version != 2u) break;
-            if ((flags & 0x04u) == 0u) break; // UNW_FLAG_CHAININFO
+            if ((flags & 0x04u) == 0u) break;
 
             const uint32_t code_count = ui[2];
             const uint32_t chain_off = 4u + (((code_count + 1u) & ~1u) * 2u);
@@ -1233,7 +1226,6 @@ bool PeView::InitFromMappedImage(uintptr_t module_base, bool is_live_relocated) 
             const size_t batch_n = (rem < kPdataBatchEntries) ? rem : kPdataBatchEntries;
             const uintptr_t batch_src = reinterpret_cast<uintptr_t>(pdata.ptr + base_i * 12u);
             if (!detail::SafeCopyBytesPod(batch_src, pdata_batch.data(), batch_n * 12u)) {
-                // Fall back to per-entry SEH copy up to the first inaccessible page.
                 for (size_t j = 0; j < batch_n; ++j) {
                     uint32_t entry[3]{};
                     if (!detail::SafeCopyBytesPod(batch_src + j * 12u, entry, sizeof(entry))) {
@@ -1424,7 +1416,7 @@ uint32_t PeView::ResolveIatSlot(const char* dll_name_ci, const char* func_name) 
         }
     }
 
-    // Delay-Import Directory (.didat) supports both RVA (grAttrs & 1) and VA forms.
+    // Delay-Import Directory (.didat) supports both RVA (grAttrs & 1) and legacy VA forms.
     if (delay_import_dir_rva != 0u && delay_import_dir_rva < size_of_image) {
         auto va_to_rva = [this](uint64_t val, uint32_t& out_rva) noexcept -> bool {
             if (val >= ptr_base && (val - ptr_base) < static_cast<uint64_t>(size_of_image)) {
@@ -1835,7 +1827,7 @@ void ScanPatternsTextImpl(const PeView& pe,
     }
 }
 
-} // namespace
+}
 
 size_t MultiAobScanner::ScanEntryPatterns(const PeView& pe, std::vector<AobHitList>& out_hits) const {
     out_hits.clear();
@@ -2442,8 +2434,8 @@ bool BuildUnifiedCodeIndex(PeView& pe, bool allow_parallel) {
         const PeSection* sec            = nullptr;
         uint32_t         beg_off        = 0u;
         uint32_t         end_off        = 0u;
-        uint32_t         fn_rva         = 0u; // chunk begin RVA (0 if !in_pdata)
-        uint32_t         primary_fn_rva = 0u; // primary begin RVA (0 if !in_pdata)
+        uint32_t         fn_rva         = 0u;
+        uint32_t         primary_fn_rva = 0u;
         bool             in_pdata       = false;
     };
 
@@ -2954,7 +2946,6 @@ void BatchFindRipXrefs(const PeView& pe,
 
     std::vector<TargetSlot> tbl(cap, TargetSlot{0u, kNil});
     std::vector<uint32_t> dup_next(target_count, kNil);
-    // 64 KB (524,288-bit) 2-hash Bloom filter to reject misses in L1/L2 before probing tbl.
     std::vector<uint64_t> bloom(8192u, 0ULL);
 
     uint32_t min_code = 0xFFFFFFFFu;
@@ -3416,7 +3407,6 @@ bool EnumerateFunctionRefs(const PeView& pe,
                 const int64_t tgt = static_cast<int64_t>(insn_rva) + ins.len + ins.rel32;
                 if (tgt >= 0 && tgt <= 0xFFFFFFFFLL && pe.IsExecRva(static_cast<uint32_t>(tgt))) {
                     const uint32_t t32 = static_cast<uint32_t>(tgt);
-                    // Only record inter-function tail jumps (skip intra-function branches across all chunks).
                     if (!is_in_same_fn(t32)) {
                         out_refs.push_back(FnRef{insn_rva, t32, 2u});
                     }
@@ -3715,7 +3705,7 @@ uint32_t FindUniqueStringRdataAutoNul(const PeView& pe, const char* str, size_t 
     return pe.FindUniqueStringRdata(str, len);
 }
 
-} // namespace
+}
 
 uint32_t ResolveRootFunctionRva(const PeView& pe, uint32_t any_rva) noexcept {
     if (!pe.valid || any_rva == 0u || pe.pdata_fns.empty()) return 0u;
@@ -3731,8 +3721,6 @@ uint32_t ResolveRootFunctionRva(const PeView& pe, uint32_t any_rva) noexcept {
         return it->primary_begin_rva;
     }
 
-    // Fallback: walk raw .pdata UNW_FLAG_CHAININFO chain (for synthetic PeViews
-    // whose pdata_fns did not pre-populate primary_begin_rva).
     uint32_t cur_begin = it->begin_rva;
     const uint8_t* const pdata = pe.pdata.ptr;
     const uint32_t psize = pe.pdata.SpanSize();
@@ -3784,7 +3772,7 @@ uint32_t ResolveRootFunctionRva(const PeView& pe, uint32_t any_rva) noexcept {
         const uint8_t version = static_cast<uint8_t>(ui[0] & 0x07u);
         const uint8_t flags = static_cast<uint8_t>((ui[0] >> 3) & 0x1Fu);
         if (version != 1u && version != 2u) break;
-        if ((flags & 0x04u) == 0u) break; // UNW_FLAG_CHAININFO
+        if ((flags & 0x04u) == 0u) break;
 
         const uint32_t code_count = ui[2];
         const uint32_t chain_off = 4u + (((code_count + 1u) & ~1u) * 2u);
@@ -3841,8 +3829,6 @@ uint32_t ResolveUniqueStringFn(const PeView& pe,
         const uint32_t t_len = sec.SpanSize();
         if (t_len < 6u) return;
 
-        // Scan for RIP-relative LEA (0x8D, ModRM mod==00 && rm==101 -> (modrm & 0xC7) == 0x05).
-        // Next RIP is (t_va + op_off + 6) since LEA has no SIB and no immediate.
         const uint8_t* cur = t_ptr;
         const uint8_t* const limit = t_ptr + (t_len - 5u);
         while (cur < limit) {
@@ -3866,7 +3852,7 @@ uint32_t ResolveUniqueStringFn(const PeView& pe,
             }
             if (hit.opcode != 0x8Du) continue;
 
-            // Reject non-map0 instructions whose opcode byte happens to be 0x8D (0F/VEX/EVEX).
+            // Reject non-map0 instructions (0F/VEX/EVEX) whose opcode byte happens to be 0x8D.
             const uint32_t insn_off = hit.insn_rva - t_va;
             bool is_map0_lea = (insn_off <= op_off);
             for (uint32_t p = insn_off; is_map0_lea && p < op_off; ++p) {
@@ -4334,4 +4320,4 @@ const std::vector<uint32_t>* ParallelRawAobCache::LookupAll(const uint8_t* pat,
     return nullptr;
 }
 
-} // namespace sig_engine
+}

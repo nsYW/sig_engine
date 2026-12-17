@@ -145,7 +145,6 @@ inline int HexCharToNibble(char c) noexcept {
     return -1;
 }
 
-// Odd primes >= 3 (coprime to 2^64) for multiplicative SPP64 hashing.
 constexpr uint64_t kSppPrimes[64] = {
       3ULL,   5ULL,   7ULL,  11ULL,  13ULL,  17ULL,  19ULL,  23ULL,
      29ULL,  31ULL,  37ULL,  41ULL,  43ULL,  47ULL,  53ULL,  59ULL,
@@ -159,13 +158,13 @@ constexpr uint64_t kSppPrimes[64] = {
 
 struct DecodedX64Ex {
     sig_x64::InsnInfo base{};
-    uint8_t map       = 0;    // 0=1B, 1=0F, 2=0F38, 3=0F3A
+    uint8_t map       = 0;
     uint8_t op        = 0;
     uint8_t mod       = 0;
-    uint8_t reg_field = 0;    // 0..15 (includes REX.R)
-    uint8_t rm_field  = 0;    // 0..15 (includes REX.B)
-    uint8_t modrm_reg = 0;    // raw 0..7 (opcode extension)
-    uint8_t vex_pp    = 0;    // 0=none, 1=66, 2=F3, 3=F2
+    uint8_t reg_field = 0;
+    uint8_t rm_field  = 0;
+    uint8_t modrm_reg = 0;
+    uint8_t vex_pp    = 0;
     uint8_t vex_vvvv  = 0xFF;
     uint8_t evex_ll   = 0;
     bool    has_66    = false;
@@ -181,8 +180,8 @@ struct DecodedX64Ex {
     bool    vex_l     = false;
     bool    is_mem        = false;
     bool    has_index     = false;
-    uint8_t sib_scale     = 0;    // 1, 2, 4, or 8 when has_index is true
-    uint8_t sib_index_reg = 0xFF; // 0..15 (includes REX.X) when has_index is true
+    uint8_t sib_scale     = 0;
+    uint8_t sib_index_reg = 0xFF;
 };
 
 DecodedX64Ex DecodeEx(const uint8_t* code, size_t max_len) noexcept {
@@ -280,91 +279,90 @@ DecodedX64Ex DecodeEx(const uint8_t* code, size_t max_len) noexcept {
     return ex;
 }
 
-// Classify instruction into [0..63] for SPP64, or -1 to ignore (NOP / INT3 / ENDBR64 padding).
 int ClassifyInsnForSpp64(const DecodedX64Ex& ex) noexcept {
     if (ex.base.len == 0u) return -1;
-    if (ex.base.is_endbr64) return -1; // Ignore CET ENDBR64/ENDBR32 so /cetcompat doesn't perturb SPP64
+    if (ex.base.is_endbr64) return -1; // Ignore CET ENDBR64/ENDBR32 so /cetcompat does not perturb SPP64.
     const uint8_t op = ex.op;
 
     if (!ex.is_vex && ex.map == 0u) {
         if (op == 0x90u && !ex.rex_b) {
-            if (ex.has_f3) return 63; // PAUSE (F3 90) preserved in dedicated bucket
-            return -1;                // NOP / 66 90 padding
+            if (ex.has_f3) return 63;
+            return -1;
         }
-        if (op == 0xCCu) return -1;              // INT3 padding
-        if (ex.has_lock) return 60;              // atomic LOCK op
+        if (op == 0xCCu) return -1;
+        if (ex.has_lock) return 60;
 
-        if (op == 0xE8u) return 0;               // CALL rel32
-        if (op == 0xE9u || op == 0xEBu) return 1;// JMP rel
-        if (op >= 0x70u && op <= 0x7Fu) return 2;// Jcc rel8
-        if (op == 0xC2u || op == 0xC3u) return 3;// RET
-        if (op == 0x8Du) return 4;               // LEA
-        if (op == 0x8Bu || op == 0x8Au) return ex.is_mem ? 5 : 6;   // MOV load / reg
-        if (op == 0x89u || op == 0x88u) return ex.is_mem ? 7 : 6;   // MOV store / reg
-        if (op == 0xC6u || op == 0xC7u) return ex.is_mem ? 8 : 9;   // MOV mem/reg, imm
-        if ((op >= 0xB0u && op <= 0xBFu)) return 9;                 // MOV reg, imm
-        if (op == 0x63u) return 10;                                 // MOVSXD
-        if (op >= 0x50u && op <= 0x57u) return 11;                  // PUSH reg
-        if (op >= 0x58u && op <= 0x5Fu) return 12;                  // POP reg
-        if (op == 0x68u || op == 0x6Au) return 11;                  // PUSH imm
-        if (op == 0x84u || op == 0x85u || op == 0xA8u || op == 0xA9u) return 13; // TEST
-        if (op >= 0x38u && op <= 0x3Du) return 14;                  // CMP
-        if (op <= 0x05u) return 15;                                 // ADD
-        if (op >= 0x08u && op <= 0x0Du) return 16;                  // OR
-        if (op >= 0x10u && op <= 0x1Du) return 17;                  // ADC/SBB
-        if (op >= 0x20u && op <= 0x25u) return 18;                  // AND
-        if (op >= 0x28u && op <= 0x2Du) return 19;                  // SUB
-        if (op >= 0x30u && op <= 0x35u) return 20;                  // XOR
+        if (op == 0xE8u) return 0;
+        if (op == 0xE9u || op == 0xEBu) return 1;
+        if (op >= 0x70u && op <= 0x7Fu) return 2;
+        if (op == 0xC2u || op == 0xC3u) return 3;
+        if (op == 0x8Du) return 4;
+        if (op == 0x8Bu || op == 0x8Au) return ex.is_mem ? 5 : 6;
+        if (op == 0x89u || op == 0x88u) return ex.is_mem ? 7 : 6;
+        if (op == 0xC6u || op == 0xC7u) return ex.is_mem ? 8 : 9;
+        if ((op >= 0xB0u && op <= 0xBFu)) return 9;
+        if (op == 0x63u) return 10;
+        if (op >= 0x50u && op <= 0x57u) return 11;
+        if (op >= 0x58u && op <= 0x5Fu) return 12;
+        if (op == 0x68u || op == 0x6Au) return 11;
+        if (op == 0x84u || op == 0x85u || op == 0xA8u || op == 0xA9u) return 13;
+        if (op >= 0x38u && op <= 0x3Du) return 14;
+        if (op <= 0x05u) return 15;
+        if (op >= 0x08u && op <= 0x0Du) return 16;
+        if (op >= 0x10u && op <= 0x1Du) return 17;
+        if (op >= 0x20u && op <= 0x25u) return 18;
+        if (op >= 0x28u && op <= 0x2Du) return 19;
+        if (op >= 0x30u && op <= 0x35u) return 20;
         if (op == 0x80u || op == 0x81u || op == 0x83u) {
             switch (ex.modrm_reg) {
-                case 0: return 15; // ADD imm
-                case 1: return 16; // OR imm
-                case 2: case 3: return 17; // ADC/SBB
-                case 4: return 18; // AND imm
-                case 5: return 19; // SUB imm
-                case 6: return 20; // XOR imm
-                case 7: return 14; // CMP imm
+                case 0: return 15;
+                case 1: return 16;
+                case 2: case 3: return 17;
+                case 4: return 18;
+                case 5: return 19;
+                case 6: return 20;
+                case 7: return 14;
                 default: return 21;
             }
         }
-        if (op == 0x69u || op == 0x6Bu) return 22;                  // IMUL imm
-        if (op == 0xC0u || op == 0xC1u || (op >= 0xD0u && op <= 0xD3u)) return 23; // SHIFT/ROT
+        if (op == 0x69u || op == 0x6Bu) return 22;
+        if (op == 0xC0u || op == 0xC1u || (op >= 0xD0u && op <= 0xD3u)) return 23;
         if (op == 0xF6u || op == 0xF7u) {
-            if (ex.modrm_reg <= 1u) return 13;                      // TEST imm
-            if (ex.modrm_reg == 2u || ex.modrm_reg == 3u) return 24;// NOT/NEG
-            return 25;                                              // MUL/IMUL/DIV/IDIV
+            if (ex.modrm_reg <= 1u) return 13;
+            if (ex.modrm_reg == 2u || ex.modrm_reg == 3u) return 24;
+            return 25;
         }
-        if (op == 0xFEu) return 26;                                 // INC/DEC8
+        if (op == 0xFEu) return 26;
         if (op == 0xFFu) {
-            if (ex.modrm_reg <= 1u) return 26;                      // INC/DEC
-            if (ex.modrm_reg == 2u || ex.modrm_reg == 3u) return 27;// CALL indirect
-            if (ex.modrm_reg == 4u || ex.modrm_reg == 5u) return 28;// JMP indirect
-            return 11;                                              // PUSH mem
+            if (ex.modrm_reg <= 1u) return 26;
+            if (ex.modrm_reg == 2u || ex.modrm_reg == 3u) return 27;
+            if (ex.modrm_reg == 4u || ex.modrm_reg == 5u) return 28;
+            return 11;
         }
-        if (op == 0x98u || op == 0x99u) return 29;                  // CDQE/CQO
-        if (op == 0x86u || op == 0x87u || (op >= 0x90u && op <= 0x97u)) return 30; // XCHG
-        if (op >= 0xA4u && op <= 0xAFu) return 31;                  // String ops (MOVS/STOS/CMPS)
+        if (op == 0x98u || op == 0x99u) return 29;
+        if (op == 0x86u || op == 0x87u || (op >= 0x90u && op <= 0x97u)) return 30;
+        if (op >= 0xA4u && op <= 0xAFu) return 31;
         return 32 + static_cast<int>(op & 3u);
     }
 
     if (!ex.is_vex && ex.map == 1u) {
-        if (op == 0x1Fu) return -1;                                 // multi-byte NOP
-        if (op >= 0x80u && op <= 0x8Fu) return 2;                   // Jcc rel32 (same class as Jcc rel8)
-        if (op >= 0x40u && op <= 0x4Fu) return 36;                  // CMOVcc
-        if (op >= 0x90u && op <= 0x9Fu) return 37;                  // SETcc
-        if (op == 0xB6u || op == 0xB7u) return 38;                  // MOVZX
-        if (op == 0xBEu || op == 0xBFu) return 39;                  // MOVSX
-        if (op == 0xAFu) return 22;                                 // IMUL
-        if (op == 0xBCu || op == 0xBDu || op == 0xB8u) return 40;   // BSF/BSR/POPCNT/TZCNT
-        if (op == 0xA3u || op == 0xABu || op == 0xB3u || op == 0xBAu || op == 0xBBu) return 41; // BT*
-        if (op == 0xA4u || op == 0xA5u || op == 0xACu || op == 0xADu) return 42; // SHLD/SHRD
-        if (op == 0xB0u || op == 0xB1u || op == 0xC0u || op == 0xC1u) return 60; // CMPXCHG/XADD
-        if (op == 0x10u || op == 0x28u || op == 0x6Eu || op == 0x6Fu) return 43; // SSE load/mov
-        if (op == 0x11u || op == 0x29u || op == 0x7Eu || op == 0x7Fu || op == 0xD6u) return 44; // SSE store/mov
-        if (op == 0x2Eu || op == 0x2Fu || op == 0xC2u) return 45;   // SSE cmp
-        if (op == 0x2Au || op == 0x2Cu || op == 0x2Du || op == 0x5Au || op == 0x5Bu) return 46; // SSE cvt
-        if (op >= 0x51u && op <= 0x5Fu) return 47 + static_cast<int>(op & 3u); // SSE arith
-        if (op >= 0xC8u && op <= 0xCFu) return 51;                  // BSWAP
+        if (op == 0x1Fu) return -1;
+        if (op >= 0x80u && op <= 0x8Fu) return 2;
+        if (op >= 0x40u && op <= 0x4Fu) return 36;
+        if (op >= 0x90u && op <= 0x9Fu) return 37;
+        if (op == 0xB6u || op == 0xB7u) return 38;
+        if (op == 0xBEu || op == 0xBFu) return 39;
+        if (op == 0xAFu) return 22;
+        if (op == 0xBCu || op == 0xBDu || op == 0xB8u) return 40;
+        if (op == 0xA3u || op == 0xABu || op == 0xB3u || op == 0xBAu || op == 0xBBu) return 41;
+        if (op == 0xA4u || op == 0xA5u || op == 0xACu || op == 0xADu) return 42;
+        if (op == 0xB0u || op == 0xB1u || op == 0xC0u || op == 0xC1u) return 60;
+        if (op == 0x10u || op == 0x28u || op == 0x6Eu || op == 0x6Fu) return 43;
+        if (op == 0x11u || op == 0x29u || op == 0x7Eu || op == 0x7Fu || op == 0xD6u) return 44;
+        if (op == 0x2Eu || op == 0x2Fu || op == 0xC2u) return 45;
+        if (op == 0x2Au || op == 0x2Cu || op == 0x2Du || op == 0x5Au || op == 0x5Bu) return 46;
+        if (op >= 0x51u && op <= 0x5Fu) return 47 + static_cast<int>(op & 3u);
+        if (op >= 0xC8u && op <= 0xCFu) return 51;
         return 52 + static_cast<int>(op & 3u);
     }
 
@@ -577,7 +575,7 @@ void ClassifyMemAccess(const DecodedX64Ex& ex, uint8_t& out_size, bool& out_is_w
     const uint8_t gp_sz = ex.rex_w ? 8u : (ex.has_66 ? 2u : 4u);
 
     if (!ex.is_vex && ex.map == 0u) {
-        if (op == 0x8Du) { // LEA
+        if (op == 0x8Du) {
             out_size = 0u;
             out_is_write = false;
             return;
@@ -736,7 +734,6 @@ void StepAffineInsn(const DecodedX64Ex& ex,
         }
     };
 
-    // Direct / indirect CALL clobbers Win64 volatile registers.
     if (!ex.is_vex && ex.map == 0u &&
         (op == 0xE8u || (op == 0xFFu && (ex.modrm_reg == 2u || ex.modrm_reg == 3u)))) {
         st.ClobberWin64Volatile();
@@ -780,7 +777,6 @@ void StepAffineInsn(const DecodedX64Ex& ex,
     }
 
     if (ex.map == 0u) {
-        // NOP / INT3 / RET / branches
         if ((op == 0x90u && !ex.rex_b) || op == 0xCCu || op == 0xC2u || op == 0xC3u ||
             op == 0xE9u || op == 0xEBu || (op >= 0x70u && op <= 0x7Fu)) {
             return;
@@ -805,7 +801,6 @@ void StepAffineInsn(const DecodedX64Ex& ex,
             }
             return;
         }
-        // LEAVE (C9): mov rsp, rbp; pop rbp
         if (op == 0xC9u) {
             if (st.has_rbp_frame) {
                 st.rsp_delta = st.rbp_delta + 8;
@@ -819,7 +814,6 @@ void StepAffineInsn(const DecodedX64Ex& ex,
             return;
         }
 
-        // PUSH reg (50..57)
         if (op >= 0x50u && op <= 0x57u) {
             const uint8_t r = static_cast<uint8_t>((op - 0x50u) | (ex.rex_b ? 8u : 0u));
             if (st.rsp_valid) {
@@ -829,7 +823,6 @@ void StepAffineInsn(const DecodedX64Ex& ex,
             }
             return;
         }
-        // POP reg (58..5F)
         if (op >= 0x58u && op <= 0x5Fu) {
             const uint8_t r = static_cast<uint8_t>((op - 0x58u) | (ex.rex_b ? 8u : 0u));
             if (r == 4u) {
@@ -845,7 +838,6 @@ void StepAffineInsn(const DecodedX64Ex& ex,
             if (r == 5u) st.has_rbp_frame = false;
             return;
         }
-        // PUSH imm (68 / 6A)
         if (op == 0x68u || op == 0x6Au) {
             if (st.rsp_valid) {
                 st.rsp_delta -= 8;
@@ -854,7 +846,6 @@ void StepAffineInsn(const DecodedX64Ex& ex,
             }
             return;
         }
-        // POP r/m64 (8F /0): invalidate rsp_delta & stack conservatively
         if (op == 0x8Fu) {
             st.rsp_valid = false;
             st.InvalidateAllStack();
@@ -864,7 +855,6 @@ void StepAffineInsn(const DecodedX64Ex& ex,
             return;
         }
 
-        // MOV r/m, r (89)
         if (op == 0x89u) {
             if (!ex.is_mem) {
                 const uint8_t dst = ex.rm_field;
@@ -903,7 +893,6 @@ void StepAffineInsn(const DecodedX64Ex& ex,
             return;
         }
 
-        // MOV r, r/m (8B)
         if (op == 0x8Bu) {
             const uint8_t dst = ex.reg_field;
             if (!ex.is_mem) {
@@ -995,7 +984,6 @@ void StepAffineInsn(const DecodedX64Ex& ex,
             return;
         }
 
-        // LEA r, [mem] (8D)
         if (op == 0x8Du && ex.is_mem) {
             const uint8_t dst = ex.reg_field;
             if (dst == 4u) {
@@ -1073,9 +1061,8 @@ void StepAffineInsn(const DecodedX64Ex& ex,
             return;
         }
 
-        // ADD / SUB / AND / OR / XOR / CMP imm (81 / 83)
         if (op == 0x81u || op == 0x83u) {
-            if (ex.modrm_reg == 7u) return; // CMP
+            if (ex.modrm_reg == 7u) return;
             if (ex.is_mem) {
                 invalidate_stack_if_mem_write();
                 return;
@@ -1109,13 +1096,11 @@ void StepAffineInsn(const DecodedX64Ex& ex,
                 }
                 if (dst == 5u) st.has_rbp_frame = false;
             } else {
-                // Covers AND rsp, imm (stack alignment) and all non-affine ALU imm ops.
                 kill_gpr(dst);
             }
             return;
         }
 
-        // ADD/SUB RAX, imm32 (05 / 2D)
         if ((op == 0x05u || op == 0x2Du) && ex.base.imm_size == 4u) {
             if (ex.rex_w && st.gpr[0].kind != AffineBaseKind::Unknown) {
                 const int64_t imm = sig_x64::ReadS32(insn_bytes + ex.base.imm_off);
@@ -1135,7 +1120,6 @@ void StepAffineInsn(const DecodedX64Ex& ex,
             return;
         }
 
-        // Flags-only CMP / TEST
         if ((op >= 0x38u && op <= 0x3Du) || op == 0x84u || op == 0x85u ||
             op == 0xA8u || op == 0xA9u ||
             (op == 0x80u && ex.modrm_reg == 7u) ||
@@ -1143,7 +1127,6 @@ void StepAffineInsn(const DecodedX64Ex& ex,
             return;
         }
 
-        // MOV imm -> reg (B0..BF)
         if (op >= 0xB0u && op <= 0xBFu) {
             const uint8_t raw_dst = static_cast<uint8_t>(
                 ((op >= 0xB8u) ? (op - 0xB8u) : (op - 0xB0u)) | (ex.rex_b ? 8u : 0u));
@@ -1152,7 +1135,6 @@ void StepAffineInsn(const DecodedX64Ex& ex,
             return;
         }
 
-        // Conservative kill for remaining map-0 GPR / stack writers
         if (op == 0x8Au) {
             kill_gpr(NormalizeGpr8(ex.reg_field, ex.has_rex));
             return;
@@ -1388,7 +1370,6 @@ void StepAffineInsn(const DecodedX64Ex& ex,
     invalidate_stack_if_mem_write();
 }
 
-// Hardened JSON DOM for OverrideTable (depth <= 8, keys <= 512, <= 256 KB).
 struct JsonVal {
     enum class Kind : uint8_t { Null, Bool, Int, Str, Arr, Obj };
     Kind kind = Kind::Null;
@@ -1520,7 +1501,7 @@ private:
             JsonVal val;
             if (!ParseValue(val, depth + 1u)) return false;
             for (const auto& existing : out.obj) {
-                if (existing.first == key) return false; // Reject duplicate JSON object keys
+                if (existing.first == key) return false;
             }
             out.obj.emplace_back(std::move(key), std::move(val));
 
@@ -1655,7 +1636,6 @@ private:
                 v = v * 10u + d;
             }
         }
-        // Accept fractional/exponent numbers in metadata fields (e.g. confidence: 0.99)
         if (pos_ < len_ && data_[pos_] == '.') {
             out.is_float = true;
             ++pos_;
@@ -1831,8 +1811,7 @@ bool ResolveVtableSiblingFromHits(const PeView& pe,
         uint32_t fn_rva = 0u;
         if (!pe.ReadPtrRva(srva, fn_rva)) return false;
         if (!pe.IsExecRva(fn_rva)) return false;
-        // Reject mid-function pointers, while allowing Win64 ABI leaf functions / MSVC this-adjustor thunks
-        // which legitimately have no .pdata RUNTIME_FUNCTION entry.
+        // Reject mid-function pointers while allowing Win64 leaf functions / this-adjustor thunks without .pdata.
         uint32_t fn_b = 0u, fn_e = 0u;
         if (pe.LookupFunction(fn_rva, fn_b, fn_e) && fn_b != fn_rva) return false;
         out_fn = fn_rva;
@@ -1851,9 +1830,6 @@ bool ResolveVtableSiblingFromHits(const PeView& pe,
         } else if (anchor_fn_rva == ref_wrapper_fn_rva) {
             base_slots.push_back(anchor_slot);
         } else {
-            // Scan contiguous .text-pointer vtable slots in [-32, +32] around anchor_slot
-            // and pick ONLY the unique nearest ref_wrapper_fn_rva (smallest |d|).
-            // Fail closed on equal-distance (-dist, +dist) tie.
             int32_t best_dist = 33;
             uint32_t best_slot = 0u;
             bool neg_ok = true;
@@ -1884,7 +1860,7 @@ bool ResolveVtableSiblingFromHits(const PeView& pe,
                     }
                 }
                 if (hit_neg && hit_pos) {
-                    return false; // Fail-Closed on equal-distance (-dist, +dist) tie
+                    return false;
                 }
                 if (hit_neg) {
                     best_dist = dist;
@@ -1903,7 +1879,6 @@ bool ResolveVtableSiblingFromHits(const PeView& pe,
         }
 
         for (uint32_t base_slot : base_slots) {
-            // Verify every intermediate slot up to rel_slot stays within contiguous valid vtable.
             const int32_t step = (rel_slot >= 0) ? 1 : -1;
             const int32_t steps = (rel_slot >= 0) ? rel_slot : -rel_slot;
             uint32_t tgt_fn = 0u;
@@ -1914,7 +1889,7 @@ bool ResolveVtableSiblingFromHits(const PeView& pe,
                 for (int32_t k = 1; k <= steps; ++k) {
                     cur_slot += static_cast<int64_t>(step) * 8LL;
                     if (!read_vtable_fn(cur_slot, tgt_fn)) {
-                        return false; // Fail-Closed: matched vtable lacks valid sibling entry
+                        return false;
                     }
                 }
             }
@@ -1924,7 +1899,7 @@ bool ResolveVtableSiblingFromHits(const PeView& pe,
                 agreed_target = tgt_fn;
                 agreed_slot = static_cast<uint32_t>(cur_slot);
             } else if (tgt_fn != agreed_target) {
-                return false; // Fail-Closed on ambiguity across vtables
+                return false;
             }
         }
     }
@@ -1935,7 +1910,7 @@ bool ResolveVtableSiblingFromHits(const PeView& pe,
     return true;
 }
 
-} // namespace
+}
 
 bool Sha256Digest::IsZero() const noexcept {
     uint8_t acc = 0u;
@@ -2094,7 +2069,7 @@ bool ComputePeFingerprint(const PeView& pe,
         return false;
     }
 
-    // Normalize ImageBase and CheckSum to 0 so header_sha256 is immune to ASLR / signing.
+    // Zero ImageBase and CheckSum so header_sha256 is invariant under ASLR and Authenticode signing.
     const size_t img_base_off = static_cast<size_t>(lfanew) +
                                 offsetof(IMAGE_NT_HEADERS64, OptionalHeader) +
                                 offsetof(IMAGE_OPTIONAL_HEADER64, ImageBase);
@@ -2111,7 +2086,6 @@ bool ComputePeFingerprint(const PeView& pe,
     Sha256Hasher hasher;
     hasher.Update(hdr_buf.data(), hdr_buf.size());
 
-    // Hash .pdata (pure RVAs, ASLR-invariant & immune to /BREPRO fixed timestamps).
     const uint32_t pdata_span = pe.pdata.ptr ? pe.pdata.SpanSize() : 0u;
     hasher.Update(&pdata_span, sizeof(pdata_span));
     if (pdata_span > 0u) {
@@ -2252,7 +2226,7 @@ bool ResolveIatThunkCallers(const PeView& pe,
                 }
             }
 
-            // Detect leading Intel CET ENDBR64 (F3 0F 1E FA) / ENDBR32 (F3 0F 1E FB) before the thunk JMP.
+            // Detect leading Intel CET ENDBR64/ENDBR32 before the thunk JMP.
             bool has_leading_endbr = false;
             if (jmp_rva >= 4u && pe.IsExecRva(jmp_rva - 4u, 4u)) {
                 const uint8_t* pre4 = pe.RvaToPtr(jmp_rva - 4u, 4u);
@@ -2277,7 +2251,6 @@ bool ResolveIatThunkCallers(const PeView& pe,
                     thunk_rvas.push_back(jmp_rva);
                 }
             } else {
-                // Mid-function tail-call jmp qword ptr [__imp_...]
                 const uint32_t prim = resolve_primary(jmp_rva, h.fn_begin);
                 raw_callers.push_back(IatCallerHit{jmp_rva, prim, 0u, iat_slot_rva});
             }
@@ -2302,8 +2275,6 @@ bool ResolveIatThunkCallers(const PeView& pe,
 
     if (raw_callers.empty()) return false;
 
-    // Sort deterministically and deduplicate by primary fn_begin (when dedup_by_fn=true)
-    // or by (fn_begin, insn_rva) (when dedup_by_fn=false, preserving multi-callsites).
     std::sort(raw_callers.begin(), raw_callers.end(),
               [](const IatCallerHit& a, const IatCallerHit& b) {
                   if (a.fn_begin != b.fn_begin) return a.fn_begin < b.fn_begin;
@@ -2468,7 +2439,7 @@ void BatchFindImm32InText(const PeView& pe,
 
     std::vector<ImmSlot> tbl(cap);
     std::vector<uint32_t> dup_next(count, kNil);
-    std::vector<uint64_t> bloom(8192u, 0ULL); // 64 KB (524,288-bit) 2-hash Bloom
+    std::vector<uint64_t> bloom(8192u, 0ULL);
 
     for (uint32_t i = 0u; i < static_cast<uint32_t>(count); ++i) {
         const uint32_t v = imms[i];
@@ -2511,7 +2482,7 @@ void BatchFindImm32InText(const PeView& pe,
         const uint8_t* const t_ptr = sec->ptr;
         const uint32_t t_va = sec->va;
         const uint32_t t_len = sec->SpanSize();
-        const uint32_t scan_limit = t_len - 3u; // pos + 4 <= t_len -> pos <= t_len - 4
+        const uint32_t scan_limit = t_len - 3u;
 
         auto verify_imm32 = [&](uint32_t pos, uint32_t expected_imm, Imm32Hit& out) noexcept -> bool {
             const uint32_t pos_rva = t_va + pos;
@@ -2747,7 +2718,6 @@ PatchSafetyStatus VerifySafeProloguePatchEx(const PeView& pe,
         return PatchSafetyStatus::InvalidRva;
     }
 
-    // (a) Shift past leading Intel CET ENDBR64/ENDBR32 if present.
     const size_t patch_offset = sig_x64::ResolveCetSafePatchOffset(fn_bytes, fn_size);
     if (out_has_endbr64) {
         *out_has_endbr64 = (patch_offset == 4u);
@@ -2793,7 +2763,6 @@ PatchSafetyStatus VerifySafeProloguePatchEx(const PeView& pe,
     const int64_t patch_beg_rva = static_cast<int64_t>(primary_fn_rva) + static_cast<int64_t>(patch_offset);
     const int64_t patch_end_rva = patch_beg_rva + static_cast<int64_t>(patch_len);
 
-    // (b) Check E8 return-address tearing and self-targeting RIP/rel32 inside [patch_offset, patch_offset + patch_len).
     size_t off = patch_offset;
     while (off < patch_offset + patch_len) {
         const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(
@@ -2826,8 +2795,6 @@ PatchSafetyStatus VerifySafeProloguePatchEx(const PeView& pe,
         off += ins.len;
     }
 
-    // (c) Verify primary chunk + ALL UNW_FLAG_CHAININFO cold chunks for inbound branches
-    //     landing strictly inside (fn_begin + patch_offset, fn_begin + patch_offset + patch_len).
     for (const auto& ch : chunks) {
         if (ch.end_rva <= ch.begin_rva) continue;
         const size_t span = static_cast<size_t>(ch.end_rva - ch.begin_rva);
@@ -3424,7 +3391,6 @@ bool DecodeImmAluCmp(const DecodedX64Ex& ex,
                      uint8_t& out_kind,
                      uint8_t& out_reg,
                      int64_t& out_imm) noexcept {
-    // out_kind: 1 = ADD, 2 = SUB, 3 = CMP, 4 = TEST_SELF
     if (ex.is_vex || ex.map != 0u || ex.is_mem) return false;
     const uint8_t op = ex.op;
 
@@ -3542,7 +3508,6 @@ bool DecodeJccOrJmp(const DecodedX64Ex& ex,
 }
 
 inline bool IsOrderedSplitCc(uint8_t cc) noexcept {
-    // JB(2), JAE(3), JBE(6), JA(7), JL(12), JGE(13), JLE(14), JG(15)
     return cc == 0x2u || cc == 0x3u || cc == 0x6u || cc == 0x7u ||
            cc == 0xCu || cc == 0xDu || cc == 0xEu || cc == 0xFu;
 }
@@ -3558,17 +3523,17 @@ enum class JmpValKind : uint8_t {
 
 struct JmpRegVal {
     JmpValKind kind        = JmpValKind::Unknown;
-    int64_t    delta       = 0;   // Unknown: cumulative sub delta from original discriminant
-    uint32_t   rip_rva     = 0u;  // RipAddr: base RVA (0 for __ImageBase, or table RVA)
-    int64_t    base_case   = 0;   // BoundedIndex..JumpTarget: minimum case value
-    uint32_t   count       = 0u;  // number of index slots [0..count)
-    uint32_t   default_rva = 0u;  // optional default branch target
-    uint8_t    shift       = 0u;  // left-shift applied to index (e.g. shl r, 2)
+    int64_t    delta       = 0;
+    uint32_t   rip_rva     = 0u;
+    int64_t    base_case   = 0;
+    uint32_t   count       = 0u;
+    uint32_t   default_rva = 0u;
+    uint8_t    shift       = 0u;
     bool       has_idx_tbl = false;
     uint32_t   idx_tbl_rva = 0u;
-    uint8_t    idx_elem_sz = 0u;  // 1 (byte) or 2 (word)
+    uint8_t    idx_elem_sz = 0u;
     uint32_t   jmp_tbl_rva = 0u;
-    uint32_t   base_rva    = 0u;  // JumpTarget: added base RVA
+    uint32_t   base_rva    = 0u;
 };
 
 struct JmpBlockState {
@@ -3916,7 +3881,6 @@ void RecoverRvaJumpTables(const PeView& pe,
                 continue;
             }
 
-            // Branches / jumps
             bool is_uncond_jmp = false;
             uint8_t cc = 0xFFu;
             uint32_t br_tgt = 0u;
@@ -3932,7 +3896,6 @@ void RecoverRvaJumpTables(const PeView& pe,
                     const uint8_t r = st.last_cmp_reg;
                     const int64_t base_c = (st.gpr[r].kind == JmpValKind::Unknown) ? st.gpr[r].delta : 0;
                     if (cc == 0x7u || cc == 0x3u) {
-                        // JA (<= max) or JAE (< max) to default: fallthrough is bounded!
                         const uint32_t cnt = static_cast<uint32_t>(st.last_cmp_imm) + ((cc == 0x7u) ? 1u : 0u);
                         JmpBlockState taken = st;
                         taken.rva = br_tgt;
@@ -3949,7 +3912,6 @@ void RecoverRvaJumpTables(const PeView& pe,
                         continue;
                     }
                     if (cc == 0x6u || cc == 0x2u) {
-                        // JBE (<= max) or JB (< max) to in-range dispatch: taken branch is bounded!
                         const uint32_t cnt = static_cast<uint32_t>(st.last_cmp_imm) + ((cc == 0x6u) ? 1u : 0u);
                         JmpBlockState taken = st;
                         taken.rva = br_tgt;
@@ -3973,7 +3935,6 @@ void RecoverRvaJumpTables(const PeView& pe,
                 continue;
             }
 
-            // Terminators / calls
             if (!ex.is_vex && ex.map == 0u &&
                 (ex.op == 0xC2u || ex.op == 0xC3u || ex.op == 0xCCu)) {
                 break;
@@ -3990,7 +3951,6 @@ void RecoverRvaJumpTables(const PeView& pe,
                 continue;
             }
 
-            // Indirect JMP (FF /4)
             if (!ex.is_vex && ex.map == 0u && ex.op == 0xFFu && ex.modrm_reg == 4u) {
                 if (!ex.is_mem) {
                     const JmpRegVal& tv = st.gpr[ex.rm_field];
@@ -4012,7 +3972,6 @@ void RecoverRvaJumpTables(const PeView& pe,
                 break;
             }
 
-            // Immediate ALU / CMP / INC / DEC / TEST
             uint8_t alu_kind = 0u, alu_reg = 0u;
             int64_t alu_imm = 0;
             if (DecodeImmAluCmp(ex, ptr + off, alu_kind, alu_reg, alu_imm)) {
@@ -4038,7 +3997,6 @@ void RecoverRvaJumpTables(const PeView& pe,
                 continue;
             }
 
-            // LEA (8D)
             if (!ex.is_vex && ex.map == 0u && ex.op == 0x8Du && ex.is_mem) {
                 const uint8_t dst = ex.reg_field;
                 if (ex.base.has_rip_rel && ex.base.disp_size == 4u) {
@@ -4095,13 +4053,11 @@ void RecoverRvaJumpTables(const PeView& pe,
                 continue;
             }
 
-            // CDQE (48 98): preserves RAX state
             if (!ex.is_vex && ex.map == 0u && ex.op == 0x98u) {
                 off += ex.base.len;
                 continue;
             }
 
-            // MOV / MOVSXD reg-to-reg (89 / 8B / 63 !is_mem)
             if (!ex.is_vex && ex.map == 0u && !ex.is_mem &&
                 (ex.op == 0x89u || ex.op == 0x8Bu || ex.op == 0x63u)) {
                 const uint8_t dst = (ex.op == 0x89u) ? ex.rm_field : ex.reg_field;
@@ -4111,7 +4067,6 @@ void RecoverRvaJumpTables(const PeView& pe,
                 continue;
             }
 
-            // MOVZX reg-to-reg (0F B6 / 0F B7 !is_mem)
             if (!ex.is_vex && ex.map == 1u && !ex.is_mem && (ex.op == 0xB6u || ex.op == 0xB7u)) {
                 if (ex.op == 0xB6u && !ex.has_rex && ex.rm_field >= 4u && ex.rm_field <= 7u) {
                     st.gpr[ex.reg_field] = JmpRegVal{};
@@ -4122,7 +4077,6 @@ void RecoverRvaJumpTables(const PeView& pe,
                 continue;
             }
 
-            // MOVZX dst, byte/word ptr [base + idx + disp] (indirect index table load!)
             if (!ex.is_vex && ex.map == 1u && ex.is_mem && !ex.base.has_rip_rel &&
                 (ex.op == 0xB6u || ex.op == 0xB7u)) {
                 const uint8_t dst = ex.reg_field;
@@ -4167,7 +4121,6 @@ void RecoverRvaJumpTables(const PeView& pe,
                 continue;
             }
 
-            // MOVSXD / MOV32 dst, dword ptr [r_base + r_idx*4 + disp] (RVA jump table load!)
             if (!ex.is_vex && ex.map == 0u && ex.is_mem && !ex.base.has_rip_rel &&
                 (ex.op == 0x63u || (ex.op == 0x8Bu && !ex.rex_w && !ex.has_66))) {
                 const uint8_t dst = ex.reg_field;
@@ -4205,7 +4158,6 @@ void RecoverRvaJumpTables(const PeView& pe,
                 continue;
             }
 
-            // ADD r64, r64 (01 / 03 !is_mem rex_w): r_off += r_base
             if (!ex.is_vex && ex.map == 0u && !ex.is_mem && ex.rex_w &&
                 (ex.op == 0x01u || ex.op == 0x03u)) {
                 const uint8_t dst = (ex.op == 0x01u) ? ex.rm_field : ex.reg_field;
@@ -4230,7 +4182,6 @@ void RecoverRvaJumpTables(const PeView& pe,
                 continue;
             }
 
-            // SHL r, imm8 (C1 /4)
             if (!ex.is_vex && ex.map == 0u && !ex.is_mem && ex.op == 0xC1u &&
                 ex.modrm_reg == 4u && ex.base.imm_size == 1u) {
                 const uint8_t dst = ex.rm_field;
@@ -4247,7 +4198,6 @@ void RecoverRvaJumpTables(const PeView& pe,
                 continue;
             }
 
-            // Conservative clobber for other instructions that write a GPR or flags.
             ClobberConservativeSwitchInsn(
                 ex,
                 [&st](uint8_t r) noexcept {
@@ -4296,7 +4246,6 @@ void RecoverCmpSubSwitchTrees(const PeView& pe,
         return false;
     };
 
-    // Track (rva, reg) pairs already consumed by an accepted higher-level switch tree.
     std::unordered_map<uint64_t, bool> consumed_roots;
     consumed_roots.reserve(64u);
 
@@ -4304,7 +4253,6 @@ void RecoverCmpSubSwitchTrees(const PeView& pe,
         return (static_cast<uint64_t>(rva) << 4u) | static_cast<uint64_t>(reg & 0x0Fu);
     };
 
-    // Scan chunks in ascending RVA order so tree roots are explored before their child subtrees.
     for (const auto& ch : chunks) {
         if (ch.end_rva <= ch.begin_rva) continue;
         const uint32_t span = ch.end_rva - ch.begin_rva;
@@ -4325,7 +4273,6 @@ void RecoverCmpSubSwitchTrees(const PeView& pe,
             if (DecodeImmAluCmp(ex, code + off, alu_kind, root_reg, alu_imm) &&
                 root_reg != 4u && root_reg != 5u &&
                 consumed_roots.find(make_root_key(start_rva, root_reg)) == consumed_roots.end()) {
-                // Quick pre-check: instruction must be followed within <= 4 insns by a conditional branch.
                 bool has_nearby_jcc = false;
                 uint32_t probe_off = off + ex.base.len;
                 for (int k = 0; k < 4 && probe_off < span; ++k) {
@@ -4390,7 +4337,6 @@ void RecoverCmpSubSwitchTrees(const PeView& pe,
                                 continue;
                             }
 
-                            // Stop on call / ret / int3 / ud2 / indirect jmp
                             if (!tex.is_vex && tex.map == 0u &&
                                 (tex.op == 0xE8u || tex.op == 0xC2u || tex.op == 0xC3u || tex.op == 0xCCu ||
                                  (tex.op == 0xFFu && tex.modrm_reg >= 2u && tex.modrm_reg <= 5u))) {
@@ -4400,7 +4346,6 @@ void RecoverCmpSubSwitchTrees(const PeView& pe,
                                 break;
                             }
 
-                            // Stop on memory writes (dispatch blocks don't write memory)
                             if (tex.is_mem) {
                                 uint8_t acc_sz = 0u;
                                 bool is_wr = false;
@@ -4485,7 +4430,6 @@ void RecoverCmpSubSwitchTrees(const PeView& pe,
                                 continue;
                             }
 
-                            // Copy / offset-adjust instructions that preserve flags
                             if (!tex.is_vex && tex.map == 0u && !tex.is_mem &&
                                 (tex.op == 0x89u || tex.op == 0x8Bu || tex.op == 0x63u)) {
                                 const uint8_t dst = (tex.op == 0x89u) ? tex.rm_field : tex.reg_field;
@@ -4525,7 +4469,6 @@ void RecoverCmpSubSwitchTrees(const PeView& pe,
                                 continue;
                             }
 
-                            // Non-dispatch instruction: clobber written GPR and burn budget.
                             if (st.non_dispatch_budget == 0u) break;
                             --st.non_dispatch_budget;
                             ClobberConservativeSwitchInsn(
@@ -4581,7 +4524,7 @@ void RecoverCmpSubSwitchTrees(const PeView& pe,
     }
 }
 
-} // namespace
+}
 
 bool RecoverSwitchTree(const PeView& pe,
                        uint32_t fn_rva,
@@ -4591,8 +4534,6 @@ bool RecoverSwitchTree(const PeView& pe,
 
     std::vector<FnChunk> chunks;
     if (!EnumerateAllChunks(pe, fn_rva, chunks) || chunks.empty()) {
-        // Fallback for leaf functions without a .pdata entry: bound by the containing
-        // executable section end, the next .pdata function start, and a 4KB cap.
         uint32_t sec_end = 0u;
         if (pe.text.ContainsRva(fn_rva, 1u)) {
             sec_end = pe.text.va + pe.text.SpanSize();
@@ -4682,7 +4623,6 @@ bool OverrideTable::ParseFromString(const char* json_text,
     HardenedJsonParser parser(json_text, len);
     if (!parser.ParseRootObject(root)) return false;
 
-    // Optional top-level status gate: if present, must be "VERIFIED".
     if (const JsonVal* top_status = root.Find("status")) {
         if (top_status->kind != JsonVal::Kind::Str || top_status->sval != "VERIFIED") {
             return false;
@@ -4743,7 +4683,7 @@ bool OverrideTable::ParseFromString(const char* json_text,
             Sha256Digest cand_sha{};
             if (match_pe_identity(prof, cand_sz, cand_sha)) {
                 if (active_profile != nullptr) {
-                    return false; // Fail-Closed on ambiguous duplicate matching profiles
+                    return false;
                 }
                 active_profile = &prof;
                 json_size_of_image = cand_sz;
@@ -4771,7 +4711,7 @@ bool OverrideTable::ParseFromString(const char* json_text,
             } else if (v.kind == JsonVal::Kind::Obj) {
                 if (const JsonVal* st = v.Find("status")) {
                     if (st->kind != JsonVal::Kind::Str) return false;
-                    if (st->sval != "VERIFIED") continue; // Skip non-VERIFIED entries
+                    if (st->sval != "VERIFIED") continue;
                 }
                 const JsonVal* num_jv = is_offset ? v.Find("offset") : v.Find("rva");
                 if (!num_jv) num_jv = v.Find("value");
@@ -4873,7 +4813,6 @@ bool OverrideTable::ParseFromString(const char* json_text,
         }
     }
 
-    // Verify all anchor_probes (via POD SEH) and symbol RVA section bounds against PE memory.
     if (verify_pe != nullptr) {
         if (!verify_pe->valid) {
             *this = OverrideTable{};
@@ -5194,14 +5133,12 @@ bool RvaDiskCache::LoadWithAnchors(const DiskCacheConfig& cfg,
     const size_t off_bytes = static_cast<size_t>(expected_off_count) * sizeof(uint32_t);
     const uint8_t* anchor_ptr = payload + rva_bytes + off_bytes + expected_extra_bytes;
 
-    // Validate all cached RVAs are 0 or < pe.size_of_image before touching outputs.
     for (uint32_t i = 0u; i < expected_rva_count; ++i) {
         uint32_t rva_val = 0u;
         std::memcpy(&rva_val, payload + static_cast<size_t>(i) * sizeof(uint32_t), sizeof(rva_val));
         if (rva_val != 0u && rva_val >= pe.size_of_image) return false;
     }
 
-    // Verify ALL stored anchor probes lie in a real section and match via POD SEH before touching outputs.
     for (uint32_t i = 0u; i < hdr.anchor_count; ++i) {
         CacheAnchorDisk a{};
         std::memcpy(&a, anchor_ptr + static_cast<size_t>(i) * sizeof(CacheAnchorDisk), sizeof(a));
@@ -5328,4 +5265,4 @@ bool RvaDiskCache::SaveWithAnchors(const DiskCacheConfig& cfg,
     return true;
 }
 
-} // namespace sig_engine
+}

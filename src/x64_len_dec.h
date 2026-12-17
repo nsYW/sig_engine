@@ -92,7 +92,7 @@ inline InsnInfo DecodeInsn(const uint8_t* code, size_t max_len) {
     if (!code || max_len == 0) return out;
     const size_t lim = (max_len > 15) ? 15 : max_len;
 
-    // Intel CET ENDBR64 (F3 0F 1E FA) / ENDBR32 (F3 0F 1E FB)
+    // Intel CET ENDBR64 (F3 0F 1E FA) / ENDBR32 (F3 0F 1E FB).
     if (lim >= 4 && code[0] == 0xF3u && code[1] == 0x0Fu && code[2] == 0x1Eu &&
         (code[3] == 0xFAu || code[3] == 0xFBu)) {
         out.len = 4;

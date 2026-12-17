@@ -45,10 +45,10 @@ struct RuntimeFn {
 
 enum RipXrefKind : uint8_t {
     kRipXrefUnknown = 0,
-    kRipXrefCall    = 1, // E8 rel32
-    kRipXrefJmp     = 2, // E9 rel32
-    kRipXrefJcc     = 3, // 0F 8x rel32
-    kRipXrefData    = 4  // [rip + disp32]
+    kRipXrefCall    = 1,
+    kRipXrefJmp     = 2,
+    kRipXrefJcc     = 3,
+    kRipXrefData    = 4
 };
 
 static constexpr uint8_t kRipXrefFlagMap0Lea = 0x01u;
@@ -56,7 +56,7 @@ static constexpr uint8_t kRipXrefFlagMap0Lea = 0x01u;
 struct RipXrefEntry {
     uint32_t target_rva = 0;
     uint32_t insn_rva   = 0;
-    uint32_t fn_rva     = 0; // .pdata chunk begin RVA (0 if outside .pdata)
+    uint32_t fn_rva     = 0;
     uint8_t  kind       = 0;
     uint8_t  opcode     = 0;
     uint8_t  flags      = 0;
@@ -66,23 +66,23 @@ struct RipXrefEntry {
 struct Imm32RefEntry {
     uint32_t imm32    = 0;
     uint32_t insn_rva = 0;
-    uint32_t fn_rva   = 0; // primary .pdata function begin RVA (0 if outside .pdata)
+    uint32_t fn_rva   = 0;
     uint8_t  opcode   = 0;
     uint8_t  reserved[3]{};
 };
 
 struct CallEdgeEntry {
-    uint32_t caller_fn_rva = 0; // primary .pdata function begin RVA (0 if outside .pdata)
+    uint32_t caller_fn_rva = 0;
     uint32_t callee_rva    = 0;
     uint32_t insn_rva      = 0;
-    uint8_t  kind          = 0; // 1 = CALL rel32, 2 = inter-fn JMP/Jcc rel32
+    uint8_t  kind          = 0;
     uint8_t  reserved[3]{};
 };
 
 struct PeCodeIndex {
-    std::vector<RipXrefEntry>  rip_xrefs;  // sorted by (target_rva, insn_rva)
-    std::vector<Imm32RefEntry> imm32_refs; // sorted by (imm32, insn_rva)
-    std::vector<CallEdgeEntry> call_edges; // sorted by (caller_fn_rva, insn_rva)
+    std::vector<RipXrefEntry>  rip_xrefs;
+    std::vector<Imm32RefEntry> imm32_refs;
+    std::vector<CallEdgeEntry> call_edges;
 
     std::pair<const RipXrefEntry*, const RipXrefEntry*> FindRipXrefs(uint32_t target_rva) const noexcept {
         const auto lo = std::lower_bound(
@@ -121,7 +121,7 @@ struct PeCodeIndex {
 struct CallGraphCSR {
     static constexpr uint32_t kInvalidIdx = 0xFFFFFFFFu;
 
-    std::vector<uint32_t> fn_rvas;           // sorted unique function entry RVAs
+    std::vector<uint32_t> fn_rvas;
     std::vector<uint32_t> fwd_row_off;
     std::vector<uint32_t> fwd_callee_idx;
     std::vector<uint32_t> fwd_call_insn_rva;
@@ -192,8 +192,7 @@ struct PeView {
     uint32_t  import_dir_rva = 0;
     uint32_t  import_dir_sz  = 0;
     bool      valid          = false;
-    // Parallel worker-thread scanning is unsafe under Windows Loader Lock (DllMain);
-    // InitFromMappedImage defaults this to !is_live_relocated for deadlock safety.
+    // Parallel scanning is unsafe under Windows Loader Lock (DllMain); InitFromMappedImage defaults to !is_live_relocated.
     bool      allow_parallel = true;
 
     PeSection text{};
@@ -225,7 +224,6 @@ struct PeView {
 
     uint32_t FindUniqueStringRdata(const char* str, size_t len_with_nul) const;
 
-    // When suffix_match is true, returns the RVA of the enclosing NUL-terminated string start.
     std::vector<uint32_t> FindAllStringsRdata(const char* str,
                                               size_t len,
                                               bool require_nul_term = true,
@@ -242,7 +240,6 @@ struct PeView {
 
 bool BuildUnifiedCodeIndex(PeView& pe, bool allow_parallel = true);
 
-// Requires pe.code_index populated via BuildUnifiedCodeIndex.
 bool BuildCallGraphCsr(const PeView& pe, CallGraphCSR& out);
 
 struct AobPattern {
@@ -359,7 +356,7 @@ void BatchFindRipXrefs(const PeView& pe,
 struct FnRef {
     uint32_t insn_rva   = 0;
     uint32_t target_rva = 0;
-    uint8_t  kind       = 0; // 1 = CALL rel32, 2 = JMP rel32, 3 = RIP-rel data/rdata
+    uint8_t  kind       = 0;
 };
 
 bool EnumerateFunctionRefs(const PeView& pe,
@@ -609,7 +606,7 @@ struct AffineSliceQuery {
     uint32_t max_offset         = 0x10000u;
     uint32_t required_align     = 1;
     uint8_t  require_write      = 2;
-    uint32_t expected_stride    = 0; // 0 = wildcard (accepts non-SIB and SIB); non-zero requires exact stride
+    uint32_t expected_stride    = 0;
 };
 
 struct AffineSliceResult {
@@ -637,7 +634,6 @@ struct SwitchCaseEntry {
     uint32_t target_rva = 0;
 };
 
-// Recovers MSVC x64 jump tables and cmp/je switch trees into sorted {case_value, target_rva} pairs.
 bool RecoverSwitchTree(const PeView& pe,
                        uint32_t fn_rva,
                        std::vector<SwitchCaseEntry>& out_cases);
@@ -673,30 +669,24 @@ bool LoadOverrideTableFromSearchDirs(const PeView& pe,
                                      const wchar_t* optional_pe_file_path = nullptr,
                                      std::wstring* out_loaded_path = nullptr) noexcept;
 
-// Walks .pdata UNW_FLAG_CHAININFO chains to recover the primary root entry RVA (0 if unmapped).
 uint32_t ResolveRootFunctionRva(const PeView& pe, uint32_t any_rva) noexcept;
 
-// Resolves the unique root function referencing .rdata string `str` via RIP-relative LEA (0x8D).
-// When allow_multi_in_same_fn is false, rejects if >1 LEA xref exists.
 uint32_t ResolveUniqueStringFn(const PeView& pe,
                                const char* str,
                                size_t len,
                                bool allow_multi_in_same_fn = false) noexcept;
 
-// Bounds-checked RIP-relative target decoder; returns 0 if out-of-bounds or outside .text (when require_text).
 uint32_t DecodeRel32Target(const PeView& pe,
                            uint32_t insn_rva,
                            uint32_t disp_off,
                            uint32_t insn_len,
                            bool require_text = false) noexcept;
 
-// Returns safe reloc-free hook prologue length within PE/.pdata/SEH bounds, or 0 if unsafe.
 uint8_t ComputeSafeHookLen(const PeView& pe,
                            uint32_t rva,
                            size_t min_len = 5u,
                            size_t max_len = 24u) noexcept;
 
-// Writes up to max_out unique primary .pdata function RVAs matching pred(text, fn_off, text_size).
 template <typename Pred>
 inline uint32_t CollectMatchingFunctions(const PeView& pe,
                                          Pred&& pred,
@@ -725,7 +715,6 @@ inline uint32_t CollectMatchingFunctions(const PeView& pe,
     return count;
 }
 
-// Header-only live PE64 .pdata index (zero <windows.h> dependency).
 struct RuntimePdataIndex {
     struct Range {
         uint32_t begin = 0u;
@@ -893,6 +882,6 @@ struct RuntimePdataIndex {
     [[nodiscard]] size_t Size() const noexcept { return ranges.size(); }
 };
 
-} // namespace sig_engine
+}
 
 #include "raw_aob_cache.h"
