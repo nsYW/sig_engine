@@ -103,7 +103,10 @@ inline uint32_t ResolveFullFunctionSpan(const PeView& pe, uint32_t fn_rva, uint3
                 // Independent MSVC functions end with RET(C3)/JMP + INT3(CC) padding and align to 16B;
                 // shrink-wrapped continuation chunks abut directly at end_rva without INT3 padding.
                 if (prev_b && cur_b && *prev_b != 0xCCu && *cur_b != 0xCCu) {
-                    is_contiguous_split = true;
+                    const bool clean_aligned_ret = (*prev_b == 0xC3u) && ((it->begin_rva & 0xFu) == 0u);
+                    if (!clean_aligned_ret) {
+                        is_contiguous_split = true;
+                    }
                 }
             }
             if (is_same_primary || is_contiguous_split) {
@@ -132,7 +135,8 @@ inline uint32_t ResolveFullFunctionSpan(const PeView& pe, uint32_t fn_rva, uint3
 } // namespace detail
 
 inline BodyContractDigest ComputeNormalizedBodyContract(const uint8_t* code,
-                                                        size_t len) noexcept {
+                                                        size_t len,
+                                                        uint32_t fn_rva = 0u) noexcept {
     BodyContractDigest out{};
     if (!code || len == 0u) return out;
 
@@ -140,22 +144,20 @@ inline BodyContractDigest ComputeNormalizedBodyContract(const uint8_t* code,
     uint64_t bh = 14695981039346656037ULL;
     uint64_t dh = 14695981039346656037ULL;
 
+    size_t effective_len = len;
     size_t pos = 0u;
-    while (pos < len) {
-        // Never break on a single 0xCC (__debugbreak() inside Paradox asserts)!
-        // Only stop on 4+ consecutive INT3 padding bytes if hashing an unbounded non-.pdata span.
-        if (pos >= 8u && pos + 3u < len &&
+    while (pos < effective_len) {
+        if (pos >= 8u && pos + 3u < effective_len &&
             code[pos] == 0xCCu && code[pos + 1u] == 0xCCu &&
             code[pos + 2u] == 0xCCu && code[pos + 3u] == 0xCCu) {
             break;
         }
-        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(code + pos, len - pos);
-        if (ins.len == 0u || pos + ins.len > len) break;
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(code + pos, effective_len - pos);
+        if (ins.len == 0u || pos + ins.len > effective_len) break;
 
         uint8_t norm[16]{};
         std::memcpy(norm, code + pos, ins.len);
 
-        // Mask relocatable targets (globals/strings via RIP-rel, CALL/JMP/Jcc rel32/rel8).
         if (ins.has_rip_rel && ins.disp_size == 4u &&
             static_cast<size_t>(ins.disp_off) + 4u <= ins.len) {
             std::memset(norm + ins.disp_off, 0, 4u);
@@ -167,6 +169,26 @@ inline BodyContractDigest ComputeNormalizedBodyContract(const uint8_t* code,
                    static_cast<size_t>(ins.imm_off) + 1u <= ins.len) {
             norm[ins.imm_off] = 0u;
         }
+        if (fn_rva != 0u && !ins.has_rip_rel && ins.disp_size == 4u &&
+            ins.modrm_off < ins.len && ins.disp_off == ins.modrm_off + 2u &&
+            (code[pos + ins.modrm_off] & 7u) == 4u) {
+            const uint32_t d32 = static_cast<uint32_t>(ins.disp32);
+            if (d32 > fn_rva + static_cast<uint32_t>(pos) &&
+                d32 < fn_rva + static_cast<uint32_t>(effective_len)) {
+                bool is_embedded_tbl = (d32 >= 0x10000u);
+                if (!is_embedded_tbl && (d32 - fn_rva) + 4u <= effective_len) {
+                    uint32_t first_tgt = 0u;
+                    std::memcpy(&first_tgt, code + (d32 - fn_rva), 4u);
+                    is_embedded_tbl = (first_tgt >= fn_rva && first_tgt < d32);
+                }
+                if (is_embedded_tbl) {
+                    effective_len = static_cast<size_t>(d32 - fn_rva);
+                    if (static_cast<size_t>(ins.disp_off) + 4u <= ins.len) {
+                        std::memset(norm + ins.disp_off, 0, 4u);
+                    }
+                }
+            }
+        }
 
         for (uint8_t i = 0; i < ins.len; ++i) {
             bh = detail::Fnv1aMixByte(bh, norm[i]);
@@ -174,7 +196,7 @@ inline BodyContractDigest ComputeNormalizedBodyContract(const uint8_t* code,
 
         // Struct-displacement & loop-constant contract (register-independent):
         // Record every non-RIP, non-RSP (and non-frame-RBP) positive memory displacement.
-        if (!ins.has_rip_rel && ins.disp_size > 0u && ins.disp32 > 0) {
+        if (!ins.has_rip_rel && ins.disp_size > 0u && ins.disp32 > 0 && ins.disp32 < 0x10000) {
             const bool is_stack_base = (ins.base_reg == 4u) || (rbp_is_frame && ins.base_reg == 5u);
             if (!is_stack_base && ins.base_reg != 0xFFu) {
                 dh = detail::Fnv1aMixU32(dh, static_cast<uint32_t>(ins.disp32));
@@ -232,7 +254,7 @@ inline BodyContractDigest ComputeFunctionBodyContract(const PeView& pe,
     if (span == 0u) return BodyContractDigest{};
     const uint8_t* ptr = pe.RvaToPtr(fn_rva, span);
     if (!ptr) return BodyContractDigest{};
-    return ComputeNormalizedBodyContract(ptr, span);
+    return ComputeNormalizedBodyContract(ptr, span, fn_rva);
 }
 
 inline bool VerifyBodyContract(const PeView& pe,
