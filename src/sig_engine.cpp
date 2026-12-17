@@ -84,7 +84,7 @@ bool SafeProbeHeaders(uintptr_t base,
     __try {
         const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
         if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
-        if (dos->e_lfanew < 0 || dos->e_lfanew > 0x10000) return false;
+        if (dos->e_lfanew < static_cast<LONG>(sizeof(IMAGE_DOS_HEADER)) || dos->e_lfanew > 0x10000) return false;
         const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + static_cast<size_t>(dos->e_lfanew));
         if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
         if (nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64) return false;
@@ -123,7 +123,11 @@ bool SafeProbeHeaders(uintptr_t base,
             out_exc_rva = exc.VirtualAddress;
             out_exc_sz  = exc.Size;
         }
-        return out_size_of_image >= 0x1000 && out_num_secs > 0 && out_num_secs <= 128;
+        if (out_size_of_image < 0x1000u || out_num_secs == 0u || out_num_secs > 128u) return false;
+        const uint64_t sec_end =
+            static_cast<uint64_t>(out_sec_offset) +
+            static_cast<uint64_t>(out_num_secs) * sizeof(IMAGE_SECTION_HEADER);
+        return sec_end <= static_cast<uint64_t>(out_size_of_image);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
@@ -444,23 +448,32 @@ void ParallelSortVector(std::vector<T>& vec, Cmp cmp, bool use_parallel, unsigne
     }
 }
 
-void PickRareProbeOffsets(const uint8_t* pat, const uint8_t* msk, size_t len,
+bool PickRareProbeOffsets(const uint8_t* pat, const uint8_t* msk, size_t len,
                           size_t& out_rare1, size_t& out_rare2) {
     out_rare1 = 0;
     out_rare2 = 0;
-    if (!pat || len == 0) return;
+    if (!pat || len == 0) return false;
+    bool found = false;
     uint8_t best1 = 255, best2 = 255;
     for (size_t i = 0; i < len; ++i) {
         if (msk && !msk[i]) continue;
         const uint8_t sc = X64ByteCommonness(pat[i]);
-        if (sc < best1) {
-            best2 = best1; out_rare2 = out_rare1;
-            best1 = sc;    out_rare1 = i;
+        if (!found || sc < best1) {
+            if (found) {
+                best2 = best1;
+                out_rare2 = out_rare1;
+            }
+            best1 = sc;
+            out_rare1 = i;
+            found = true;
         } else if (sc < best2) {
-            best2 = sc;    out_rare2 = i;
+            best2 = sc;
+            out_rare2 = i;
         }
     }
+    if (!found) return false;
     if (best2 == 255) out_rare2 = out_rare1;
+    return true;
 }
 
 template <typename OnHitFn>
@@ -468,10 +481,10 @@ void ScanTextLinear(const PeView& pe, const AobPattern& p, OnHitFn&& on_hit) {
     const uint8_t* t_ptr = pe.text.ptr;
     const uint32_t t_va  = pe.text.va;
     const uint32_t t_len = pe.text.SpanSize();
-    if (!t_ptr || !p.bytes || p.len == 0 || p.anchor_len == 0 || p.len > t_len) return;
+    if (!t_ptr || !p.bytes || p.len == 0 || p.len > t_len) return;
 
     size_t r1 = 0, r2 = 0;
-    PickRareProbeOffsets(p.bytes, p.mask, p.len, r1, r2);
+    if (!PickRareProbeOffsets(p.bytes, p.mask, p.len, r1, r2)) return;
     const uint8_t b1 = p.bytes[r1];
     const uint8_t b2 = p.bytes[r2];
     const uint8_t* cur = t_ptr + r1;
@@ -801,19 +814,62 @@ bool VerifyRipXref(const PeView& pe,
         uint8_t op = 0;
         if (MatchesCandidateInsn(t_ptr, t_va, cand_off, pos, ins, false, expected_target, op)) {
             uint32_t best_off = cand_off;
-            if (back == 1u && pos >= win_floor + 2u && (t_ptr[pos - 2u] & 0xF0u) == 0x40u) {
-                const bool is_ff_thunk = (t_ptr[pos - 1u] == 0xFFu &&
-                                          (t_ptr[pos] == 0x25u || t_ptr[pos] == 0x15u));
-                if (!is_ff_thunk || t_ptr[pos - 2u] == 0x48u) {
-                    const uint32_t cand2 = pos - 2u;
-                    const sig_x64::InsnInfo ins2 = sig_x64::DecodeInsn(t_ptr + cand2, limit_end - cand2);
-                    uint8_t op2 = 0;
-                    if (ins2.len == ins.len + 1u &&
-                        MatchesCandidateInsn(t_ptr, t_va, cand2, pos, ins2, false, expected_target, op2)) {
-                        best_off = cand2;
-                        op = op2;
+            uint32_t cur_len = ins.len;
+            const bool is_ff_thunk = (t_ptr[pos - 1u] == 0xFFu &&
+                                      (t_ptr[pos] == 0x25u || t_ptr[pos] == 0x15u));
+            auto try_extend = [&](uint32_t cand2) noexcept -> bool {
+                const sig_x64::InsnInfo ins2 = sig_x64::DecodeInsn(t_ptr + cand2, limit_end - cand2);
+                uint8_t op2 = 0;
+                if (ins2.len == cur_len + (best_off - cand2) &&
+                    MatchesCandidateInsn(t_ptr, t_va, cand2, pos, ins2, false, expected_target, op2)) {
+                    best_off = cand2;
+                    cur_len = ins2.len;
+                    op = op2;
+                    return true;
+                }
+                return false;
+            };
+            while (best_off > win_floor && cur_len < 15u) {
+                if (best_off < pos - 1u) {
+                    const uint8_t cur_head = t_ptr[best_off];
+                    if (cur_head == 0x62u || cur_head == 0xC4u || cur_head == 0xC5u) break;
+                } else if (!is_ff_thunk) {
+                    if (best_off >= win_floor + 4u && t_ptr[best_off - 4u] == 0x62u &&
+                        try_extend(best_off - 4u)) {
+                        break;
+                    }
+                    if (best_off >= win_floor + 3u && t_ptr[best_off - 3u] == 0xC4u &&
+                        try_extend(best_off - 3u)) {
+                        break;
+                    }
+                    if (best_off >= win_floor + 2u && t_ptr[best_off - 2u] == 0xC5u &&
+                        try_extend(best_off - 2u)) {
+                        break;
+                    }
+                    if (best_off >= win_floor + 2u && t_ptr[best_off - 2u] == 0x0Fu &&
+                        (t_ptr[best_off - 1u] == 0x38u || t_ptr[best_off - 1u] == 0x3Au) &&
+                        try_extend(best_off - 2u)) {
+                        continue;
+                    }
+                    if (t_ptr[best_off - 1u] == 0x0Fu && try_extend(best_off - 1u)) {
+                        continue;
                     }
                 }
+                const uint8_t b1 = t_ptr[best_off - 1u];
+                if (is_ff_thunk) {
+                    if (best_off == pos - 1u && b1 == 0x48u) {
+                        try_extend(best_off - 1u);
+                    }
+                    break;
+                }
+                const bool is_rex = ((b1 & 0xF0u) == 0x40u);
+                const bool is_leg = (b1 == 0x66u || b1 == 0x67u || b1 == 0xF0u || b1 == 0xF2u ||
+                                     b1 == 0xF3u || b1 == 0x26u || b1 == 0x2Eu || b1 == 0x36u ||
+                                     b1 == 0x3Eu || b1 == 0x64u || b1 == 0x65u);
+                if ((is_rex || is_leg) && try_extend(best_off - 1u)) {
+                    continue;
+                }
+                break;
             }
             out.insn_rva   = t_va + best_off;
             out.fn_begin   = in_fn ? fn_beg : 0u;
@@ -950,6 +1006,7 @@ bool PeView::InitFromMappedImage(uintptr_t module_base, bool is_live_relocated) 
         const uint32_t max_span = size_of_image - ps.va;
         if (ps.vsize > max_span) ps.vsize = max_span;
         if (ps.raw_size > max_span) ps.raw_size = max_span;
+        if (ps.SpanSize() == 0u) continue;
         ps.ptr = reinterpret_cast<const uint8_t*>(base + ps.va);
 
         all_sections.push_back(ps);
@@ -1077,7 +1134,7 @@ bool PeView::InitFromMappedImage(uintptr_t module_base, bool is_live_relocated) 
     }
 
     auto fast_read_rva = [&](uint32_t rva, void* dst, size_t len) noexcept -> bool {
-        if (len == 0u || static_cast<uint64_t>(rva) + len > static_cast<uint64_t>(size_of_image)) {
+        if (len == 0u || rva > size_of_image || len > static_cast<size_t>(size_of_image - rva)) {
             return false;
         }
         if (!is_live_relocated) {
@@ -1162,7 +1219,7 @@ bool PeView::InitFromMappedImage(uintptr_t module_base, bool is_live_relocated) 
             std::memcpy(entry, pdata.ptr + i * 12u, sizeof(entry));
             const uint32_t b = entry[0], e = entry[1], u = entry[2];
             if (b == 0u && e == 0u) break;
-            if (e > b && IsExecRva(b, 1u)) {
+            if (e > b && e <= size_of_image && IsExecRva(b, e - b)) {
                 const uint32_t primary_b = resolve_primary_begin(b, u);
                 pdata_fns.push_back(RuntimeFn{b, e, primary_b});
             }
@@ -1188,7 +1245,7 @@ bool PeView::InitFromMappedImage(uintptr_t module_base, bool is_live_relocated) 
                         pdata_done = true;
                         break;
                     }
-                    if (e > b && IsExecRva(b, 1u)) {
+                    if (e > b && e <= size_of_image && IsExecRva(b, e - b)) {
                         const uint32_t primary_b = resolve_primary_begin(b, u);
                         pdata_fns.push_back(RuntimeFn{b, e, primary_b});
                     }
@@ -1203,7 +1260,7 @@ bool PeView::InitFromMappedImage(uintptr_t module_base, bool is_live_relocated) 
                     pdata_done = true;
                     break;
                 }
-                if (e > b && IsExecRva(b, 1u)) {
+                if (e > b && e <= size_of_image && IsExecRva(b, e - b)) {
                     const uint32_t primary_b = resolve_primary_begin(b, u);
                     pdata_fns.push_back(RuntimeFn{b, e, primary_b});
                 }
@@ -1214,14 +1271,17 @@ bool PeView::InitFromMappedImage(uintptr_t module_base, bool is_live_relocated) 
 
     bool sorted = true;
     for (size_t i = 1; i < pdata_fns.size(); ++i) {
-        if (pdata_fns[i].begin_rva < pdata_fns[i - 1].begin_rva) {
+        if (pdata_fns[i].begin_rva < pdata_fns[i - 1].begin_rva ||
+            (pdata_fns[i].begin_rva == pdata_fns[i - 1].begin_rva &&
+             pdata_fns[i].end_rva < pdata_fns[i - 1].end_rva)) {
             sorted = false;
             break;
         }
     }
     if (!sorted) {
         std::sort(pdata_fns.begin(), pdata_fns.end(), [](const RuntimeFn& a, const RuntimeFn& b) {
-            return a.begin_rva < b.begin_rva;
+            if (a.begin_rva != b.begin_rva) return a.begin_rva < b.begin_rva;
+            return a.end_rva < b.end_rva;
         });
     }
 
@@ -1291,23 +1351,21 @@ bool PeView::IsExecRva(uint32_t rva, uint32_t len) const {
 }
 
 const uint8_t* PeView::RvaToPtr(uint32_t rva, size_t min_bytes) const {
-    if (!valid || min_bytes == 0) return nullptr;
-    if (static_cast<uint64_t>(rva) + min_bytes > size_of_image) return nullptr;
+    if (!valid || min_bytes == 0u) return nullptr;
+    if (rva > size_of_image || min_bytes > static_cast<size_t>(size_of_image - rva)) return nullptr;
     return reinterpret_cast<const uint8_t*>(base + rva);
 }
 
 bool PeView::ReadU32(uint32_t rva, uint32_t& out) const {
     const uint8_t* p = RvaToPtr(rva, 4);
     if (!p) return false;
-    std::memcpy(&out, p, 4);
-    return true;
+    return detail::SafeCopyBytesPod(reinterpret_cast<uintptr_t>(p), &out, sizeof(out));
 }
 
 bool PeView::ReadU64(uint32_t rva, uint64_t& out) const {
     const uint8_t* p = RvaToPtr(rva, 8);
     if (!p) return false;
-    std::memcpy(&out, p, 8);
-    return true;
+    return detail::SafeCopyBytesPod(reinterpret_cast<uintptr_t>(p), &out, sizeof(out));
 }
 
 bool PeView::ReadPtrRva(uint32_t rva, uint32_t& out_target_rva) const {
@@ -1587,7 +1645,7 @@ void ScanPatternsTextImpl(const PeView& pe,
     size_t bucketed_count = 0;
     for (uint32_t i = 0; i < static_cast<uint32_t>(pat_count); ++i) {
         const auto& p = pats[i];
-        if (!p.bytes || p.len == 0 || p.anchor_len == 0 || p.len > t_len) continue;
+        if (!p.bytes || p.len == 0 || p.len > t_len) continue;
         uint16_t aoff = 0u;
         if (!PickBest2ByteAnchor(p.bytes, p.mask, p.len, aoff, freq_ptr)) {
             fallback_idx.push_back(i);
@@ -2025,7 +2083,6 @@ AobHitList ScanSingleAutoWildcardPass(const PeView& pe,
     p.mask = mask;
     p.len = static_cast<uint16_t>(len);
     ComputeBestAnchor(mask, len, p.anchor_off, p.anchor_len);
-    if (p.anchor_len == 0u) return hit;
 
     if (mode == AutoWildcardScanMode::PrimaryFnRva) {
         ScanTextLinear(pe, p, [&](uint32_t hit_rva) {
@@ -2233,9 +2290,28 @@ size_t ScanScopedAob(const PeView& pe,
     if (!pe.text.ContainsRva(fn_begin, fn_end - fn_begin)) return 0;
     if (fn_end - fn_begin < pat_len) return 0;
 
-    uint8_t aoff = 0, alen = 0;
-    ComputeBestAnchor(mask, pat_len, aoff, alen);
-    if (alen == 0) return 0;
+    size_t aoff = 0u;
+    size_t alen = 0u;
+    if (!mask) {
+        aoff = 0u;
+        alen = pat_len;
+    } else {
+        size_t cur_off = 0u;
+        size_t cur_len = 0u;
+        for (size_t i = 0u; i < pat_len; ++i) {
+            if (mask[i] != 0u) {
+                if (cur_len == 0u) cur_off = i;
+                ++cur_len;
+                if (cur_len > alen) {
+                    aoff = cur_off;
+                    alen = cur_len;
+                }
+            } else {
+                cur_len = 0u;
+            }
+        }
+    }
+    if (alen == 0u) return 0;
 
     const uint8_t* t_ptr = pe.text.ptr;
     const uint32_t t_va  = pe.text.va;
@@ -2480,15 +2556,19 @@ bool BuildUnifiedCodeIndex(PeView& pe, bool allow_parallel) {
                 const uint32_t span_end_rva = sec_va + span_end;
 
                 uint32_t off = sp.beg_off;
+                bool at_pad_boundary = true;
                 while (off < span_end) {
                     if (!sp.in_pdata) {
                         const uint8_t b0 = sec_ptr[off];
                         if (b0 == 0xCCu || b0 == 0x90u) {
                             ++off;
+                            at_pad_boundary = true;
                             continue;
                         }
-                        if (b0 == 0x00u && off + 1u < span_end && sec_ptr[off + 1u] == 0x00u) {
+                        if (b0 == 0x00u &&
+                            (at_pad_boundary || (off + 1u < span_end && sec_ptr[off + 1u] == 0x00u))) {
                             while (off < span_end && sec_ptr[off] == 0x00u) ++off;
+                            at_pad_boundary = true;
                             continue;
                         }
                     }
@@ -2496,6 +2576,7 @@ bool BuildUnifiedCodeIndex(PeView& pe, bool allow_parallel) {
                     const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(sec_ptr + off, span_end - off);
                     if (ins.len == 0u) {
                         ++off;
+                        at_pad_boundary = true;
                         continue;
                     }
 
@@ -2563,6 +2644,38 @@ bool BuildUnifiedCodeIndex(PeView& pe, bool allow_parallel) {
                         std::memcpy(&imm, sec_ptr + off + ins.imm_off, 4u);
                         tbl.imm32_refs.push_back(
                             Imm32RefEntry{imm, insn_rva, span_prim_rva, op, {}});
+                    }
+
+                    if (!sp.in_pdata) {
+                        bool is_map0_ins = true;
+                        bool is_map1_ins = false;
+                        bool has_rex_b = false;
+                        for (uint32_t p = 0u; p < ins.opcode_off; ++p) {
+                            const uint8_t pb = sec_ptr[off + p];
+                            if (pb == 0x0Fu) {
+                                is_map0_ins = false;
+                                is_map1_ins = (p + 1u == ins.opcode_off);
+                                break;
+                            }
+                            if (pb == 0xC4u || pb == 0xC5u || pb == 0x62u) {
+                                is_map0_ins = false;
+                                break;
+                            }
+                            if ((pb & 0xF0u) == 0x40u) {
+                                has_rex_b = (pb & 0x01u) != 0u;
+                            }
+                        }
+                        const bool is_ff_jmp =
+                            is_map0_ins && op == 0xFFu &&
+                            ins.modrm_off != 0u && ins.modrm_off < ins.len &&
+                            (((sec_ptr[off + ins.modrm_off] >> 3) & 7u) == 4u ||
+                             ((sec_ptr[off + ins.modrm_off] >> 3) & 7u) == 5u);
+                        at_pad_boundary =
+                            ins.is_direct_jmp_rel32 ||
+                            is_ff_jmp ||
+                            (is_map0_ins && (op == 0xC2u || op == 0xC3u || op == 0xCCu ||
+                                             op == 0xEBu || (op == 0x90u && !has_rex_b))) ||
+                            (is_map1_ins && (op == 0x0Bu || op == 0x1Fu));
                     }
 
                     off += ins.len;
@@ -4035,98 +4148,102 @@ void ParallelRawAobCache::ScanParallel(const PeView& pe) {
     const uint8_t* const text = pe.text.ptr;
     const uint32_t tv = pe.text.va;
     const uint32_t ts = pe.text.SpanSize();
-    if (ts < 2u) return;
+    if (ts == 0u) return;
 
     const size_t n = entries.size();
     std::vector<uint32_t> head(65536u, kNil);
     std::vector<uint32_t> next(n, kNil);
     std::vector<uint32_t> fallback;
+    bool has_bucketed = false;
 
     for (uint32_t i = 0u; i < static_cast<uint32_t>(n); ++i) {
         const Entry& e = entries[i];
-        if (e.anchor_off != 0xFFFFu && e.len >= 2u) {
+        if (ts >= 2u && e.anchor_off != 0xFFFFu && e.len >= 2u) {
             const uint8_t* pb = arena.data() + e.data_off;
             const uint16_t key = static_cast<uint16_t>(pb[e.anchor_off]) |
                                  (static_cast<uint16_t>(pb[e.anchor_off + 1u]) << 8u);
             next[i] = head[key];
             head[key] = i;
+            has_bucketed = true;
         } else {
             fallback.push_back(i);
         }
     }
 
-    static constexpr uint32_t kChunkBytes = 1024u * 1024u;
-    const size_t num_chunks = (static_cast<size_t>(ts - 1u) + kChunkBytes - 1u) / kChunkBytes;
-    const unsigned nthreads = detail::CalcWorkerCount(pe, num_chunks, 8u);
+    if (ts >= 2u && has_bucketed) {
+        static constexpr uint32_t kChunkBytes = 1024u * 1024u;
+        const size_t num_chunks = (static_cast<size_t>(ts - 1u) + kChunkBytes - 1u) / kChunkBytes;
+        const unsigned nthreads = detail::CalcWorkerCount(pe, num_chunks, 8u);
 
-    struct Hit { uint32_t idx; uint32_t rva; };
-    std::vector<std::vector<Hit>> chunk_hits(num_chunks);
-    std::atomic<size_t> next_chunk{0u};
+        struct Hit { uint32_t idx; uint32_t rva; };
+        std::vector<std::vector<Hit>> chunk_hits(num_chunks);
+        std::atomic<size_t> next_chunk{0u};
 
-    auto worker = [&]() {
-        const uint8_t* const adata = arena.data();
-        for (;;) {
-            const size_t c = next_chunk.fetch_add(1u, std::memory_order_relaxed);
-            if (c >= num_chunks) break;
-            const uint32_t c_beg = static_cast<uint32_t>(c * kChunkBytes);
-            uint32_t c_end = c_beg + kChunkBytes;
-            if (c_end > ts - 1u) c_end = ts - 1u;
+        auto worker = [&]() {
+            const uint8_t* const adata = arena.data();
+            for (;;) {
+                const size_t c = next_chunk.fetch_add(1u, std::memory_order_relaxed);
+                if (c >= num_chunks) break;
+                const uint32_t c_beg = static_cast<uint32_t>(c * kChunkBytes);
+                uint32_t c_end = c_beg + kChunkBytes;
+                if (c_end > ts - 1u) c_end = ts - 1u;
 
-            auto& out_h = chunk_hits[c];
-            for (uint32_t pos = c_beg; pos < c_end; ++pos) {
-                const uint16_t key = static_cast<uint16_t>(text[pos]) |
-                                     (static_cast<uint16_t>(text[pos + 1u]) << 8u);
-                uint32_t idx = head[key];
-                if (idx == kNil) continue;
-                for (; idx != kNil; idx = next[idx]) {
-                    const Entry& e = entries[idx];
-                    if (pos < e.anchor_off) continue;
-                    const uint32_t start = pos - e.anchor_off;
-                    if (start + e.len > ts) continue;
-                    const uint8_t* pb = adata + e.data_off;
-                    if (e.mask_off == kUnmasked) {
-                        if (std::memcmp(text + start, pb, e.len) != 0) continue;
-                    } else {
-                        const uint8_t* pm = adata + e.mask_off;
-                        bool ok = true;
-                        for (uint16_t j = 0u; j < e.len; ++j) {
-                            if (pm[j] && text[start + j] != pb[j]) {
-                                ok = false;
-                                break;
+                auto& out_h = chunk_hits[c];
+                for (uint32_t pos = c_beg; pos < c_end; ++pos) {
+                    const uint16_t key = static_cast<uint16_t>(text[pos]) |
+                                         (static_cast<uint16_t>(text[pos + 1u]) << 8u);
+                    uint32_t idx = head[key];
+                    if (idx == kNil) continue;
+                    for (; idx != kNil; idx = next[idx]) {
+                        const Entry& e = entries[idx];
+                        if (pos < e.anchor_off) continue;
+                        const uint32_t start = pos - e.anchor_off;
+                        if (start + e.len > ts) continue;
+                        const uint8_t* pb = adata + e.data_off;
+                        if (e.mask_off == kUnmasked) {
+                            if (std::memcmp(text + start, pb, e.len) != 0) continue;
+                        } else {
+                            const uint8_t* pm = adata + e.mask_off;
+                            bool ok = true;
+                            for (uint16_t j = 0u; j < e.len; ++j) {
+                                if (pm[j] && text[start + j] != pb[j]) {
+                                    ok = false;
+                                    break;
+                                }
                             }
+                            if (!ok) continue;
                         }
-                        if (!ok) continue;
+                        out_h.push_back(Hit{idx, tv + start});
                     }
-                    out_h.push_back(Hit{idx, tv + start});
                 }
             }
-        }
-    };
+        };
 
-    if (nthreads <= 1u) {
-        worker();
-    } else {
-        std::vector<std::thread> threads;
-        try {
-            threads.reserve(nthreads - 1u);
-            for (unsigned t = 1u; t < nthreads; ++t) {
-                threads.emplace_back(worker);
+        if (nthreads <= 1u) {
+            worker();
+        } else {
+            std::vector<std::thread> threads;
+            try {
+                threads.reserve(nthreads - 1u);
+                for (unsigned t = 1u; t < nthreads; ++t) {
+                    threads.emplace_back(worker);
+                }
+            } catch (...) {
             }
-        } catch (...) {
+            worker();
+            for (auto& th : threads) {
+                if (th.joinable()) th.join();
+            }
         }
-        worker();
-        for (auto& th : threads) {
-            if (th.joinable()) th.join();
-        }
-    }
 
-    for (size_t c = 0u; c < num_chunks; ++c) {
-        for (const Hit& h : chunk_hits[c]) {
-            Entry& e = entries[h.idx];
-            if (e.hit_count == 0u) e.first_rva = h.rva;
-            ++e.hit_count;
-            if (e.collect_all && e.all_rvas.size() < max_collect_all) {
-                e.all_rvas.push_back(h.rva);
+        for (size_t c = 0u; c < num_chunks; ++c) {
+            for (const Hit& h : chunk_hits[c]) {
+                Entry& e = entries[h.idx];
+                if (e.hit_count == 0u) e.first_rva = h.rva;
+                ++e.hit_count;
+                if (e.collect_all && e.all_rvas.size() < max_collect_all) {
+                    e.all_rvas.push_back(h.rva);
+                }
             }
         }
     }
@@ -4143,11 +4260,12 @@ void ParallelRawAobCache::ScanParallel(const PeView& pe) {
                 return true;
             });
         } else {
-            const uint32_t r = FastFindUniqueRaw(pe, pb, pm, e.len, false);
-            if (r != 0u) {
-                e.first_rva = r;
-                e.hit_count = 1u;
-            }
+            FastForEachRaw(pe, pb, pm, e.len, [&](uint32_t off) {
+                const uint32_t rva = tv + off;
+                if (e.hit_count == 0u) e.first_rva = rva;
+                ++e.hit_count;
+                return e.hit_count < 2u;
+            });
         }
     }
 

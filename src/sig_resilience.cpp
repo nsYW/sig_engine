@@ -167,6 +167,7 @@ struct DecodedX64Ex {
     uint8_t modrm_reg = 0;    // raw 0..7 (opcode extension)
     uint8_t vex_pp    = 0;    // 0=none, 1=66, 2=F3, 3=F2
     uint8_t vex_vvvv  = 0xFF;
+    uint8_t evex_ll   = 0;
     bool    has_66    = false;
     bool    has_f2    = false;
     bool    has_f3    = false;
@@ -248,7 +249,8 @@ DecodedX64Ex DecodeEx(const uint8_t* code, size_t max_len) noexcept {
             ex.rex_w = (b2 & 0x80u) != 0u;
             ex.vex_vvvv = static_cast<uint8_t>((~(b2 >> 3u)) & 0x0Fu);
             ex.vex_pp = static_cast<uint8_t>(b2 & 0x03u);
-            ex.vex_l = ((b3 >> 5) & 3u) != 0u;
+            ex.evex_ll = static_cast<uint8_t>((b3 >> 5) & 3u);
+            ex.vex_l = (ex.evex_ll != 0u);
         } else if (code[pos] == 0x0Fu) {
             if (pos + 2u == ex.base.opcode_off && code[pos + 1u] == 0x38u) ex.map = 2u;
             else if (pos + 2u == ex.base.opcode_off && code[pos + 1u] == 0x3Au) ex.map = 3u;
@@ -630,6 +632,11 @@ void ClassifyMemAccess(const DecodedX64Ex& ex, uint8_t& out_size, bool& out_is_w
         if (op == 0xA4u || op == 0xA5u || op == 0xACu || op == 0xADu) { out_size = gp_sz; out_is_write = true; return; }
         if (op == 0xB0u || op == 0xC0u) { out_size = 1u; out_is_write = true; return; }
         if (op == 0xB1u || op == 0xC1u) { out_size = gp_sz; out_is_write = true; return; }
+        if (op == 0xC7u && ex.modrm_reg == 1u) {
+            out_size = ex.rex_w ? 16u : 8u;
+            out_is_write = true;
+            return;
+        }
 
         const uint8_t sse_sz = ex.has_f3 ? 4u : (ex.has_f2 ? 8u : 16u);
         if (op == 0x10u) { out_size = sse_sz; out_is_write = false; return; }
@@ -654,11 +661,18 @@ void ClassifyMemAccess(const DecodedX64Ex& ex, uint8_t& out_size, bool& out_is_w
     }
 
     if (ex.is_vex && ex.map == 1u) {
-        const uint8_t vex_sz = (ex.vex_pp == 2u) ? 4u : ((ex.vex_pp == 3u) ? 8u : (ex.vex_l ? 32u : 16u));
-        if (op == 0x10u || op == 0x28u || op == 0x6Fu || (op >= 0x51u && op <= 0x5Fu)) {
+        const uint8_t vec_sz = (ex.evex_ll == 2u) ? 64u : (ex.vex_l ? 32u : 16u);
+        const uint8_t vex_sz = (ex.vex_pp == 2u) ? 4u : ((ex.vex_pp == 3u) ? 8u : vec_sz);
+        if (op == 0x28u || op == 0x6Fu || op == 0x5Bu) {
+            out_size = vec_sz; out_is_write = false; return;
+        }
+        if (op == 0x29u || op == 0x7Fu) {
+            out_size = vec_sz; out_is_write = true; return;
+        }
+        if (op == 0x10u || (op >= 0x51u && op <= 0x5Fu)) {
             out_size = vex_sz; out_is_write = false; return;
         }
-        if (op == 0x11u || op == 0x29u || op == 0x7Fu) {
+        if (op == 0x11u) {
             out_size = vex_sz; out_is_write = true; return;
         }
         if (op == 0x2Eu || op == 0x2Fu) { out_size = (ex.vex_pp == 1u) ? 8u : 4u; out_is_write = false; return; }
@@ -726,6 +740,13 @@ void StepAffineInsn(const DecodedX64Ex& ex,
     if (!ex.is_vex && ex.map == 0u &&
         (op == 0xE8u || (op == 0xFFu && (ex.modrm_reg == 2u || ex.modrm_reg == 3u)))) {
         st.ClobberWin64Volatile();
+        if (st.rsp_valid) {
+            for (size_t i = 0u; i < BoundedAffineSlicer::kNumStackSlots; ++i) {
+                if (st.stack[i].used && st.stack[i].frame_off < st.rsp_delta + 0x20LL) {
+                    st.stack[i].used = false;
+                }
+            }
+        }
         return;
     }
 
@@ -738,7 +759,7 @@ void StepAffineInsn(const DecodedX64Ex& ex,
                 } else if (op == 0xF6u) {
                     kill_gpr(ex.reg_field);
                     kill_gpr(ex.vex_vvvv);
-                } else {
+                } else if (op == 0xF2u || op == 0xF5u || op == 0xF7u) {
                     kill_gpr(ex.reg_field);
                 }
             } else if (ex.map == 3u) {
@@ -750,7 +771,7 @@ void StepAffineInsn(const DecodedX64Ex& ex,
             } else if (ex.map == 1u) {
                 if (op == 0x7Eu && ex.vex_pp == 1u && !ex.is_mem) {
                     kill_gpr(ex.rm_field);
-                } else if (op == 0x50u || op == 0xD7u || op == 0x2Cu || op == 0x2Du) {
+                } else if (op == 0x50u || op == 0xD7u || op == 0x2Cu || op == 0x2Du || op == 0xC5u) {
                     kill_gpr(ex.reg_field);
                 }
             }
@@ -765,6 +786,25 @@ void StepAffineInsn(const DecodedX64Ex& ex,
             return;
         }
 
+        if (op == 0xC8u) {
+            kill_gpr(4u);
+            kill_gpr(5u);
+            return;
+        }
+        if (op == 0x9Cu) {
+            if (st.rsp_valid) {
+                st.rsp_delta -= 8;
+                st.InvalidateStackRange(st.rsp_delta, 8u);
+                st.StoreStack(st.rsp_delta, AffineVal{});
+            }
+            return;
+        }
+        if (op == 0x9Du) {
+            if (st.rsp_valid) {
+                st.rsp_delta += 8;
+            }
+            return;
+        }
         // LEAVE (C9): mov rsp, rbp; pop rbp
         if (op == 0xC9u) {
             if (st.has_rbp_frame) {
@@ -1254,10 +1294,33 @@ void StepAffineInsn(const DecodedX64Ex& ex,
     if (ex.map == 1u) {
         if (op == 0x1Fu || (op >= 0x80u && op <= 0x8Fu)) return;
         invalidate_stack_if_mem_write();
+        if (op == 0x31u) {
+            kill_gpr(0u);
+            kill_gpr(2u);
+            return;
+        }
+        if (op == 0x01u && ex.base.modrm_off != 0u && insn_bytes[ex.base.modrm_off] == 0xF9u) {
+            kill_gpr(0u);
+            kill_gpr(1u);
+            kill_gpr(2u);
+            return;
+        }
+        if (op == 0xA2u) {
+            kill_gpr(0u);
+            kill_gpr(1u);
+            kill_gpr(2u);
+            kill_gpr(3u);
+            return;
+        }
         if ((op >= 0x40u && op <= 0x4Fu) || op == 0xAFu || op == 0xB6u || op == 0xB7u ||
             op == 0xB8u || op == 0xBCu || op == 0xBDu || op == 0xBEu || op == 0xBFu ||
-            op == 0x2Cu || op == 0x2Du || op == 0x50u || op == 0xD7u) {
+            op == 0x2Cu || op == 0x2Du || op == 0x50u || op == 0xD7u || op == 0xC5u) {
             kill_gpr(ex.reg_field);
+            return;
+        }
+        if (op == 0xABu || op == 0xB3u || op == 0xBBu ||
+            (op == 0xBAu && ex.modrm_reg >= 5u && ex.modrm_reg <= 7u)) {
+            if (!ex.is_mem) kill_gpr(ex.rm_field);
             return;
         }
         if (op >= 0x90u && op <= 0x9Fu) {
@@ -1268,8 +1331,13 @@ void StepAffineInsn(const DecodedX64Ex& ex,
             if (!ex.is_mem) kill_gpr(ex.rm_field);
             return;
         }
-        if (op == 0xC7u && !ex.is_mem && (ex.modrm_reg == 6u || ex.modrm_reg == 7u)) {
-            kill_gpr(ex.rm_field);
+        if (op == 0xC7u) {
+            if (ex.is_mem && ex.modrm_reg == 1u) {
+                kill_gpr(0u);
+                kill_gpr(2u);
+            } else if (!ex.is_mem && (ex.modrm_reg == 6u || ex.modrm_reg == 7u)) {
+                kill_gpr(ex.rm_field);
+            }
             return;
         }
         if (op == 0x7Eu && !ex.has_f3 && !ex.is_mem) {
@@ -1519,21 +1587,43 @@ private:
                 case 'r':  out.push_back('\r'); break;
                 case 't':  out.push_back('\t'); break;
                 case 'u': {
-                    if (pos_ + 4u > len_) return false;
+                    auto read_hex4 = [&](uint32_t& out_u16) noexcept -> bool {
+                        if (pos_ + 4u > len_) return false;
+                        uint32_t v = 0u;
+                        for (int k = 0; k < 4; ++k) {
+                            const int nib = HexCharToNibble(data_[pos_++]);
+                            if (nib < 0) return false;
+                            v = (v << 4) | static_cast<uint32_t>(nib);
+                        }
+                        out_u16 = v;
+                        return true;
+                    };
                     uint32_t cp = 0u;
-                    for (int k = 0; k < 4; ++k) {
-                        const int nib = HexCharToNibble(data_[pos_++]);
-                        if (nib < 0) return false;
-                        cp = (cp << 4) | static_cast<uint32_t>(nib);
+                    if (!read_hex4(cp)) return false;
+                    if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                        if (pos_ + 6u > len_ || data_[pos_] != '\\' || data_[pos_ + 1u] != 'u') {
+                            return false;
+                        }
+                        pos_ += 2u;
+                        uint32_t lo = 0u;
+                        if (!read_hex4(lo) || lo < 0xDC00u || lo > 0xDFFFu) return false;
+                        cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                    } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                        return false;
                     }
-                    if (cp == 0u) return false; // Reject embedded NUL (\u0000)
+                    if (cp == 0u) return false;
                     if (cp < 0x80u) {
                         out.push_back(static_cast<char>(cp));
                     } else if (cp < 0x800u) {
                         out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
                         out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-                    } else {
+                    } else if (cp < 0x10000u) {
                         out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+                        out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                        out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                    } else {
+                        out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+                        out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
                         out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
                         out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
                     }
@@ -3376,11 +3466,12 @@ bool DecodeImmAluCmp(const DecodedX64Ex& ex,
         return true;
     }
     if (op == 0x80u && ex.base.imm_size == 1u) {
+        if (!ex.has_rex && ex.rm_field >= 4u && ex.rm_field <= 7u) return false;
         if (ex.modrm_reg == 0u) out_kind = 1u;
         else if (ex.modrm_reg == 5u) out_kind = 2u;
         else if (ex.modrm_reg == 7u) out_kind = 3u;
         else return false;
-        out_reg = NormalizeGpr8(ex.rm_field, ex.has_rex);
+        out_reg = ex.rm_field;
         out_imm = static_cast<uint8_t>(insn_bytes[ex.base.imm_off]);
         return true;
     }
@@ -3403,11 +3494,14 @@ bool DecodeImmAluCmp(const DecodedX64Ex& ex,
         return true;
     }
     if (op == 0x84u) {
-        const uint8_t r1 = NormalizeGpr8(ex.reg_field, ex.has_rex);
-        const uint8_t r2 = NormalizeGpr8(ex.rm_field, ex.has_rex);
-        if (r1 == r2) {
+        if (!ex.has_rex &&
+            ((ex.reg_field >= 4u && ex.reg_field <= 7u) ||
+             (ex.rm_field >= 4u && ex.rm_field <= 7u))) {
+            return false;
+        }
+        if (ex.reg_field == ex.rm_field) {
             out_kind = 4u;
-            out_reg = r2;
+            out_reg = ex.rm_field;
             out_imm = 0;
             return true;
         }
@@ -3547,6 +3641,7 @@ void EmitAbsPtrTableCases(const PeView& pe,
                           uint32_t jmp_tbl_rva,
                           const JmpRegVal& idx_val,
                           std::vector<SwitchCaseEntry>& out_cases) {
+    if (idx_val.shift != 0u) return;
     if (idx_val.count == 0u || idx_val.count > 4096u) return;
     if (jmp_tbl_rva == 0u || jmp_tbl_rva >= pe.size_of_image) return;
     auto in_fn_chunks = [&chunks](uint32_t rva) noexcept -> bool {
@@ -3586,6 +3681,159 @@ void EmitAbsPtrTableCases(const PeView& pe,
     }
     if (!cand.empty()) {
         out_cases.insert(out_cases.end(), cand.begin(), cand.end());
+    }
+}
+
+template <typename KillFn>
+void ClobberConservativeSwitchInsn(const DecodedX64Ex& ex,
+                                   KillFn&& kill_reg,
+                                   bool& last_cmp_valid) noexcept {
+    const uint8_t op = ex.op;
+    if (!ex.is_vex && ex.map == 0u) {
+        if (op == 0x8Bu || op == 0x63u) {
+            kill_reg(ex.reg_field);
+        } else if (op == 0x8Au) {
+            kill_reg(NormalizeGpr8(ex.reg_field, ex.has_rex));
+        } else if (op == 0x69u || op == 0x6Bu) {
+            kill_reg(ex.reg_field);
+            last_cmp_valid = false;
+        } else if (op >= 0xB0u && op <= 0xBFu) {
+            const uint8_t raw = static_cast<uint8_t>(
+                ((op >= 0xB8u) ? (op - 0xB8u) : (op - 0xB0u)) | (ex.rex_b ? 8u : 0u));
+            const uint8_t dst = (op <= 0xB7u) ? NormalizeGpr8(raw, ex.has_rex) : raw;
+            kill_reg(dst);
+        } else if (op >= 0x58u && op <= 0x5Fu) {
+            const uint8_t r = static_cast<uint8_t>((op - 0x58u) | (ex.rex_b ? 8u : 0u));
+            kill_reg(r);
+        } else if (op == 0x8Fu) {
+            if (!ex.is_mem) kill_reg(ex.rm_field);
+        } else if (op == 0x88u || op == 0xC6u) {
+            if (!ex.is_mem) kill_reg(NormalizeGpr8(ex.rm_field, ex.has_rex));
+        } else if (op == 0xC7u) {
+            if (!ex.is_mem) kill_reg(ex.rm_field);
+        } else if (op < 0x38u) {
+            const uint8_t low = static_cast<uint8_t>(op & 7u);
+            if (low == 0u || low == 1u) {
+                if (!ex.is_mem) {
+                    kill_reg((low == 0u) ? NormalizeGpr8(ex.rm_field, ex.has_rex) : ex.rm_field);
+                }
+            } else if (low == 2u || low == 3u) {
+                kill_reg((low == 2u) ? NormalizeGpr8(ex.reg_field, ex.has_rex) : ex.reg_field);
+            } else if (low == 4u || low == 5u) {
+                kill_reg(0u);
+            }
+            last_cmp_valid = false;
+        } else if (op < 0x40u || op == 0x84u || op == 0x85u || op == 0xA8u || op == 0xA9u) {
+            last_cmp_valid = false;
+        } else if (op == 0x80u || op == 0x81u || op == 0x83u) {
+            if (ex.modrm_reg != 7u && !ex.is_mem) {
+                kill_reg((op == 0x80u) ? NormalizeGpr8(ex.rm_field, ex.has_rex) : ex.rm_field);
+            }
+            last_cmp_valid = false;
+        } else if (op == 0xC0u || op == 0xC1u || (op >= 0xD0u && op <= 0xD3u)) {
+            if (!ex.is_mem) {
+                const bool is8 = (op == 0xC0u || op == 0xD0u || op == 0xD2u);
+                kill_reg(is8 ? NormalizeGpr8(ex.rm_field, ex.has_rex) : ex.rm_field);
+            }
+            last_cmp_valid = false;
+        } else if (op == 0x86u || op == 0x87u) {
+            kill_reg((op == 0x86u) ? NormalizeGpr8(ex.reg_field, ex.has_rex) : ex.reg_field);
+            if (!ex.is_mem) {
+                kill_reg((op == 0x86u) ? NormalizeGpr8(ex.rm_field, ex.has_rex) : ex.rm_field);
+            }
+        } else if (op >= 0x90u && op <= 0x97u) {
+            if (op != 0x90u || ex.rex_b) {
+                kill_reg(0u);
+                kill_reg(static_cast<uint8_t>((op - 0x90u) | (ex.rex_b ? 8u : 0u)));
+            }
+        } else if (op == 0x99u) {
+            kill_reg(2u);
+        } else if (op == 0xA0u || op == 0xA1u) {
+            kill_reg(0u);
+        } else if (op == 0xF6u || op == 0xF7u) {
+            if (ex.modrm_reg == 2u) {
+                if (!ex.is_mem) {
+                    kill_reg((op == 0xF6u) ? NormalizeGpr8(ex.rm_field, ex.has_rex) : ex.rm_field);
+                }
+            } else if (ex.modrm_reg == 3u) {
+                if (!ex.is_mem) {
+                    kill_reg((op == 0xF6u) ? NormalizeGpr8(ex.rm_field, ex.has_rex) : ex.rm_field);
+                }
+                last_cmp_valid = false;
+            } else if (ex.modrm_reg >= 4u) {
+                kill_reg(0u);
+                kill_reg(2u);
+                last_cmp_valid = false;
+            } else {
+                last_cmp_valid = false;
+            }
+        } else if (op == 0xFEu || (op == 0xFFu && ex.modrm_reg <= 1u)) {
+            if (!ex.is_mem) {
+                kill_reg((op == 0xFEu) ? NormalizeGpr8(ex.rm_field, ex.has_rex) : ex.rm_field);
+            }
+            last_cmp_valid = false;
+        }
+    } else if (!ex.is_vex && ex.map == 1u) {
+        if (op == 0xB6u || op == 0xB7u || op == 0xBEu || op == 0xBFu ||
+            (op >= 0x40u && op <= 0x4Fu) || op == 0xC5u) {
+            kill_reg(ex.reg_field);
+        } else if (op == 0xAFu || op == 0xBCu || op == 0xBDu || op == 0xB8u) {
+            kill_reg(ex.reg_field);
+            last_cmp_valid = false;
+        } else if (op >= 0x90u && op <= 0x9Fu) {
+            if (!ex.is_mem) kill_reg(NormalizeGpr8(ex.rm_field, ex.has_rex));
+        } else if (op == 0xA4u || op == 0xA5u || op == 0xACu || op == 0xADu) {
+            if (!ex.is_mem) kill_reg(ex.rm_field);
+            last_cmp_valid = false;
+        } else if (op == 0xABu || op == 0xB3u || op == 0xBBu || op == 0xA3u || op == 0xBAu) {
+            if (!ex.is_mem && (op == 0xABu || op == 0xB3u || op == 0xBBu ||
+                               (op == 0xBAu && ex.modrm_reg >= 5u && ex.modrm_reg <= 7u))) {
+                kill_reg(ex.rm_field);
+            }
+            last_cmp_valid = false;
+        } else if (op == 0xB0u || op == 0xB1u) {
+            kill_reg(0u);
+            if (!ex.is_mem) {
+                kill_reg((op == 0xB0u) ? NormalizeGpr8(ex.rm_field, ex.has_rex) : ex.rm_field);
+            }
+            last_cmp_valid = false;
+        } else if (op == 0xC0u || op == 0xC1u) {
+            kill_reg((op == 0xC0u) ? NormalizeGpr8(ex.reg_field, ex.has_rex) : ex.reg_field);
+            if (!ex.is_mem) {
+                kill_reg((op == 0xC0u) ? NormalizeGpr8(ex.rm_field, ex.has_rex) : ex.rm_field);
+            }
+            last_cmp_valid = false;
+        } else if (op >= 0xC8u && op <= 0xCFu) {
+            kill_reg(static_cast<uint8_t>((op - 0xC8u) | (ex.rex_b ? 8u : 0u)));
+        } else if (op == 0x31u) {
+            kill_reg(0u);
+            kill_reg(2u);
+        } else if (op == 0xA2u) {
+            kill_reg(0u);
+            kill_reg(1u);
+            kill_reg(2u);
+            kill_reg(3u);
+        }
+    } else if (ex.is_vex && ex.base.modrm_off != 0u) {
+        if (ex.map == 2u) {
+            if (op == 0xF3u) {
+                kill_reg(ex.vex_vvvv);
+                last_cmp_valid = false;
+            } else if (op == 0xF6u) {
+                kill_reg(ex.reg_field);
+                kill_reg(ex.vex_vvvv);
+            } else if (op == 0xF2u || op == 0xF5u || op == 0xF7u) {
+                kill_reg(ex.reg_field);
+                if (op == 0xF2u || (op == 0xF5u && ex.vex_pp == 0u) ||
+                    (op == 0xF7u && ex.vex_pp == 0u)) {
+                    last_cmp_valid = false;
+                }
+            }
+        } else if (ex.map == 3u && op == 0xF0u) {
+            kill_reg(ex.reg_field);
+        } else if (ex.map == 1u && (op == 0x50u || op == 0xD7u || op == 0x2Cu || op == 0x2Du || op == 0xC5u)) {
+            kill_reg(ex.reg_field);
+        }
     }
 }
 
@@ -3753,7 +4001,7 @@ void RecoverRvaJumpTables(const PeView& pe,
                            ex.base.base_reg < 16u && ex.sib_index_reg < 16u) {
                     const JmpRegVal& bv = st.gpr[ex.base.base_reg];
                     const JmpRegVal& iv = st.gpr[ex.sib_index_reg];
-                    if (bv.kind == JmpValKind::RipAddr &&
+                    if (bv.kind == JmpValKind::RipAddr && iv.shift == 0u &&
                         (iv.kind == JmpValKind::BoundedIndex || iv.kind == JmpValKind::IndirectIndex)) {
                         const int64_t tbl64 = static_cast<int64_t>(bv.rip_rva) + ex.base.disp32;
                         if (tbl64 > 0 && tbl64 < static_cast<int64_t>(pe.size_of_image)) {
@@ -3865,7 +4113,11 @@ void RecoverRvaJumpTables(const PeView& pe,
 
             // MOVZX reg-to-reg (0F B6 / 0F B7 !is_mem)
             if (!ex.is_vex && ex.map == 1u && !ex.is_mem && (ex.op == 0xB6u || ex.op == 0xB7u)) {
-                st.gpr[ex.reg_field] = st.gpr[ex.rm_field];
+                if (ex.op == 0xB6u && !ex.has_rex && ex.rm_field >= 4u && ex.rm_field <= 7u) {
+                    st.gpr[ex.reg_field] = JmpRegVal{};
+                } else {
+                    st.gpr[ex.reg_field] = st.gpr[ex.rm_field];
+                }
                 off += ex.base.len;
                 continue;
             }
@@ -3996,34 +4248,12 @@ void RecoverRvaJumpTables(const PeView& pe,
             }
 
             // Conservative clobber for other instructions that write a GPR or flags.
-            if (!ex.is_vex && ex.map == 0u) {
-                if (ex.op == 0x8Bu || ex.op == 0x8Au || ex.op == 0x63u || ex.op == 0x69u || ex.op == 0x6Bu) {
-                    st.gpr[ex.reg_field] = JmpRegVal{};
-                } else if (ex.op >= 0xB0u && ex.op <= 0xBFu) {
-                    const uint8_t raw = static_cast<uint8_t>(
-                        ((ex.op >= 0xB8u) ? (ex.op - 0xB8u) : (ex.op - 0xB0u)) | (ex.rex_b ? 8u : 0u));
-                    st.gpr[raw & 0x0Fu] = JmpRegVal{};
-                } else if (ex.op >= 0x58u && ex.op <= 0x5Fu) {
-                    const uint8_t r = static_cast<uint8_t>((ex.op - 0x58u) | (ex.rex_b ? 8u : 0u));
-                    st.gpr[r & 0x0Fu] = JmpRegVal{};
-                } else if (!ex.is_mem && (ex.op == 0x31u || ex.op == 0x33u || ex.op == 0x29u || ex.op == 0x2Bu ||
-                                          ex.op == 0x09u || ex.op == 0x0Bu || ex.op == 0x21u || ex.op == 0x23u ||
-                                          ex.op == 0xC7u || ex.op == 0xC6u)) {
-                    const uint8_t dst = (ex.op == 0x33u || ex.op == 0x2Bu || ex.op == 0x0Bu || ex.op == 0x23u)
-                                            ? ex.reg_field
-                                            : ex.rm_field;
-                    st.gpr[dst] = JmpRegVal{};
-                    st.last_cmp_valid = false;
-                } else if (ex.op < 0x40u || ex.op == 0x80u || ex.op == 0x81u || ex.op == 0x83u ||
-                           ex.op == 0x84u || ex.op == 0x85u || ex.op == 0xF6u || ex.op == 0xF7u) {
-                    st.last_cmp_valid = false;
-                }
-            } else if (!ex.is_vex && ex.map == 1u) {
-                if (ex.op == 0xBEu || ex.op == 0xBFu || ex.op == 0xAFu ||
-                    (ex.op >= 0x40u && ex.op <= 0x4Fu)) {
-                    st.gpr[ex.reg_field] = JmpRegVal{};
-                }
-            }
+            ClobberConservativeSwitchInsn(
+                ex,
+                [&st](uint8_t r) noexcept {
+                    if (r < 16u) st.gpr[r] = JmpRegVal{};
+                },
+                st.last_cmp_valid);
 
             off += ex.base.len;
         }
@@ -4267,8 +4497,13 @@ void RecoverCmpSubSwitchTrees(const PeView& pe,
                             }
                             if (!tex.is_vex && tex.map == 1u && !tex.is_mem &&
                                 (tex.op == 0xB6u || tex.op == 0xB7u)) {
-                                st.tracked[tex.reg_field] = st.tracked[tex.rm_field];
-                                st.delta[tex.reg_field] = st.delta[tex.rm_field];
+                                if (tex.op == 0xB6u && !tex.has_rex &&
+                                    tex.rm_field >= 4u && tex.rm_field <= 7u) {
+                                    st.tracked[tex.reg_field] = false;
+                                } else {
+                                    st.tracked[tex.reg_field] = st.tracked[tex.rm_field];
+                                    st.delta[tex.reg_field] = st.delta[tex.rm_field];
+                                }
                                 loff += tex.base.len;
                                 continue;
                             }
@@ -4293,21 +4528,12 @@ void RecoverCmpSubSwitchTrees(const PeView& pe,
                             // Non-dispatch instruction: clobber written GPR and burn budget.
                             if (st.non_dispatch_budget == 0u) break;
                             --st.non_dispatch_budget;
-                            if (!tex.is_vex && tex.map == 0u) {
-                                if (tex.op == 0x8Bu || tex.op == 0x8Au || tex.op == 0x63u ||
-                                    tex.op == 0x69u || tex.op == 0x6Bu) {
-                                    st.tracked[tex.reg_field] = false;
-                                } else if (tex.op >= 0xB0u && tex.op <= 0xBFu) {
-                                    const uint8_t raw = static_cast<uint8_t>(
-                                        ((tex.op >= 0xB8u) ? (tex.op - 0xB8u) : (tex.op - 0xB0u)) |
-                                        (tex.rex_b ? 8u : 0u));
-                                    st.tracked[raw & 0x0Fu] = false;
-                                } else if (tex.op < 0x40u || tex.op == 0x80u || tex.op == 0x81u ||
-                                           tex.op == 0x83u || tex.op == 0x84u || tex.op == 0x85u ||
-                                           tex.op == 0xF6u || tex.op == 0xF7u) {
-                                    st.last_cmp_valid = false;
-                                }
-                            }
+                            ClobberConservativeSwitchInsn(
+                                tex,
+                                [&st](uint8_t r) noexcept {
+                                    if (r < 16u) st.tracked[r] = false;
+                                },
+                                st.last_cmp_valid);
                             bool any_tracked = false;
                             for (size_t r = 0u; r < 16u; ++r) {
                                 if (st.tracked[r]) {

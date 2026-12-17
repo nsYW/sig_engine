@@ -95,7 +95,9 @@ inline uint32_t ResolveFullFunctionSpan(const PeView& pe, uint32_t fn_rva, uint3
             fns.begin(), fns.end(), fn_rva,
             [](const RuntimeFn& r, uint32_t key) noexcept { return r.begin_rva < key; });
         while (it != fns.end()) {
-            const bool is_same_primary = (it->begin_rva == fn_rva || it->primary_begin_rva == fn_rva);
+            const bool is_same_primary =
+                (it->begin_rva == fn_rva ||
+                 (it->primary_begin_rva == fn_rva && it->begin_rva <= end_rva));
             bool is_contiguous_split = false;
             if (!is_same_primary && it->begin_rva == end_rva && end_rva > fn_rva) {
                 const uint8_t* prev_b = pe.RvaToPtr(end_rva - 1u, 1u);
@@ -169,17 +171,27 @@ inline BodyContractDigest ComputeNormalizedBodyContract(const uint8_t* code,
                    static_cast<size_t>(ins.imm_off) + 1u <= ins.len) {
             norm[ins.imm_off] = 0u;
         }
+        bool is_map0 = true;
+        uint8_t rex = 0u;
+        for (uint8_t k = 0u; k < ins.opcode_off && k < ins.len; ++k) {
+            const uint8_t pb = code[pos + k];
+            if (pb == 0x0Fu || pb == 0xC4u || pb == 0xC5u || pb == 0x62u) {
+                is_map0 = false;
+                break;
+            }
+            if ((pb & 0xF0u) == 0x40u) rex = pb;
+        }
+        bool is_embedded_tbl = false;
         if (fn_rva != 0u && !ins.has_rip_rel && ins.disp_size == 4u &&
             ins.modrm_off + 1u < ins.len && ins.disp_off == ins.modrm_off + 2u &&
             (code[pos + ins.modrm_off] & 7u) == 4u && ins.base_reg != 4u) {
             const uint8_t  sib       = code[pos + ins.modrm_off + 1u];
             const uint8_t  sib_scale = static_cast<uint8_t>((sib >> 6) & 3u);
-            const uint8_t  sib_index = static_cast<uint8_t>((sib >> 3) & 7u);
+            const uint8_t  sib_index = static_cast<uint8_t>(((sib >> 3) & 7u) | ((rex & 0x02u) ? 8u : 0u));
             const uint32_t d32       = static_cast<uint32_t>(ins.disp32);
             if (sib_index != 4u &&
                 d32 > fn_rva + static_cast<uint32_t>(pos) &&
                 d32 < fn_rva + static_cast<uint32_t>(effective_len)) {
-                bool is_embedded_tbl = false;
                 if (sib_scale == 2u) {
                     if ((d32 - fn_rva) + 4u <= effective_len) {
                         uint32_t first_tgt = 0u;
@@ -204,7 +216,9 @@ inline BodyContractDigest ComputeNormalizedBodyContract(const uint8_t* code,
 
         // Struct-displacement & loop-constant contract (register-independent):
         // Record every non-RIP, non-RSP (and non-frame-RBP) positive memory displacement.
-        if (!ins.has_rip_rel && ins.disp_size > 0u && ins.disp32 > 0 && ins.disp32 < 0x10000) {
+        if (!is_embedded_tbl && !ins.has_rip_rel && ins.disp_size > 0u &&
+            !(ins.is_evex && ins.disp_size == 1u) &&
+            ins.disp32 > 0 && ins.disp32 < 0x10000) {
             const bool is_stack_base = (ins.base_reg == 4u) || (rbp_is_frame && ins.base_reg == 5u);
             if (!is_stack_base && ins.base_reg != 0xFFu) {
                 dh = detail::Fnv1aMixU32(dh, static_cast<uint32_t>(ins.disp32));
@@ -215,31 +229,34 @@ inline BodyContractDigest ComputeNormalizedBodyContract(const uint8_t* code,
         if (!ins.is_branch_or_call && ins.imm_size >= 1u && ins.imm_size <= 4u &&
             ins.opcode_off < ins.len &&
             static_cast<size_t>(ins.imm_off) + ins.imm_size <= ins.len) {
-            bool is_map0 = true;
-            uint8_t rex = 0u;
-            for (uint8_t k = 0u; k < ins.opcode_off; ++k) {
-                const uint8_t pb = code[pos + k];
-                if (pb == 0x0Fu || pb == 0xC4u || pb == 0xC5u || pb == 0x62u) {
-                    is_map0 = false;
-                    break;
-                }
-                if ((pb & 0xF0u) == 0x40u) rex = pb;
-            }
             if (is_map0) {
                 const uint8_t op = code[pos + ins.opcode_off];
                 // 0x80/0x81/0x83 (ALU r/m, imm), 0x3C/0x3D (CMP al/eax, imm),
                 // 0x69/0x6B (IMUL), 0xC6/0xC7 /0 (MOV r/m, imm), 0xB8..0xBF (non-REX.W MOV reg, imm)
+                const bool is_rsp_alu = (op == 0x81u || op == 0x83u) &&
+                                        ins.modrm_off < ins.len &&
+                                        (code[pos + ins.modrm_off] & 0xC7u) == 0xC4u &&
+                                        (rex & 0x01u) == 0u;
                 const bool is_mov_rm = (op == 0xC6u || op == 0xC7u) &&
                                        ins.modrm_off < ins.len &&
                                        (((code[pos + ins.modrm_off] >> 3) & 7u) == 0u);
                 const bool is_mov_reg = (op >= 0xB8u && op <= 0xBFu) && ((rex & 0x08u) == 0u);
-                if (op == 0x80u || op == 0x81u || op == 0x83u || op == 0x3Cu || op == 0x3Du ||
-                    op == 0x69u || op == 0x6Bu || is_mov_rm || is_mov_reg) {
-                    uint32_t imm_val = 0u;
-                    std::memcpy(&imm_val, code + pos + ins.imm_off, ins.imm_size);
-                    if (imm_val >= 0x10u && imm_val <= 0x4000u) {
-                        dh = detail::Fnv1aMixU32(dh, 0x80000000u | imm_val);
-                        ++out.disp_count;
+                if (!is_rsp_alu &&
+                    (op == 0x80u || op == 0x81u || op == 0x83u || op == 0x3Cu || op == 0x3Du ||
+                     op == 0x69u || op == 0x6Bu || is_mov_rm || is_mov_reg)) {
+                    if ((op == 0x83u || op == 0x6Bu) && ins.imm_size == 1u) {
+                        const int32_t s = static_cast<int8_t>(code[pos + ins.imm_off]);
+                        if (s >= 0x10 && s <= 0x4000) {
+                            dh = detail::Fnv1aMixU32(dh, 0x80000000u | static_cast<uint32_t>(s));
+                            ++out.disp_count;
+                        }
+                    } else {
+                        uint32_t imm_val = 0u;
+                        std::memcpy(&imm_val, code + pos + ins.imm_off, ins.imm_size);
+                        if (imm_val >= 0x10u && imm_val <= 0x4000u) {
+                            dh = detail::Fnv1aMixU32(dh, 0x80000000u | imm_val);
+                            ++out.disp_count;
+                        }
                     }
                 }
             }
@@ -271,20 +288,22 @@ inline bool VerifyBodyContract(const PeView& pe,
                                BodyContractMode mode = BodyContractMode::kStructDispSafe,
                                BodyContractDigest* out_actual = nullptr) noexcept {
     if (mode == BodyContractMode::kDisabled) return true;
-    if (!fn_rva || (spec.disp_hash_1 == 0ULL && spec.body_hash_1 == 0ULL)) return true;
+    const bool has_disp = (spec.disp_hash_1 != 0ULL || spec.disp_hash_2 != 0ULL);
+    const bool has_body = (spec.body_hash_1 != 0ULL || spec.body_hash_2 != 0ULL);
+    if (!fn_rva || (!has_disp && !has_body)) return true;
 
     const BodyContractDigest actual = ComputeFunctionBodyContract(pe, fn_rva, spec.max_bytes);
     if (out_actual) *out_actual = actual;
     if (actual.insn_count == 0u) return false;
 
-    const bool disp_ok = (spec.disp_hash_1 == 0ULL) ||
-                         (actual.disp_hash == spec.disp_hash_1) ||
+    const bool disp_ok = !has_disp ||
+                         (spec.disp_hash_1 != 0ULL && actual.disp_hash == spec.disp_hash_1) ||
                          (spec.disp_hash_2 != 0ULL && actual.disp_hash == spec.disp_hash_2);
     if (mode == BodyContractMode::kStructDispSafe) {
         return disp_ok;
     }
-    const bool body_ok = (spec.body_hash_1 == 0ULL) ||
-                         (actual.body_hash == spec.body_hash_1) ||
+    const bool body_ok = !has_body ||
+                         (spec.body_hash_1 != 0ULL && actual.body_hash == spec.body_hash_1) ||
                          (spec.body_hash_2 != 0ULL && actual.body_hash == spec.body_hash_2);
     return disp_ok && body_ok;
 }
@@ -368,7 +387,8 @@ inline BatchContractVerifyResult VerifyAndAutoSleepContracts(
     for (size_t i = 0u; i < count; ++i) {
         const uint32_t rva = rvas[i];
         const BodyContract& spec = table[i];
-        if (rva == 0u || (spec.disp_hash_1 == 0ULL && spec.body_hash_1 == 0ULL)) {
+        if (rva == 0u || (spec.disp_hash_1 == 0ULL && spec.disp_hash_2 == 0ULL &&
+                          spec.body_hash_1 == 0ULL && spec.body_hash_2 == 0ULL)) {
             continue;
         }
         ++res.checked;
@@ -398,7 +418,8 @@ inline BatchContractVerifyResult VerifyAndAutoSleepContracts(
     for (size_t i = 0u; i < count; ++i) {
         const BodyContractTarget& t = targets[i];
         if (!t.enabled || t.rva == 0u ||
-            (t.entry.disp_hash_1 == 0ULL && t.entry.body_hash_1 == 0ULL)) {
+            (t.entry.disp_hash_1 == 0ULL && t.entry.disp_hash_2 == 0ULL &&
+             t.entry.body_hash_1 == 0ULL && t.entry.body_hash_2 == 0ULL)) {
             continue;
         }
         ++res.checked;
@@ -477,21 +498,27 @@ inline bool DumpBodyContractsHeader(const PeView&                  pe,
         const BodyContractDigest d = r.rva
             ? ComputeFunctionBodyContract(pe, r.rva, r.max_bytes)
             : BodyContractDigest{};
-        const uint64_t sec_dh = (r.prev_disp_h1 != 0ULL && r.prev_disp_h1 != d.disp_hash)
-                                    ? r.prev_disp_h1
-                                    : ((r.prev_disp_h2 != 0ULL && r.prev_disp_h2 != d.disp_hash) ? r.prev_disp_h2 : 0ULL);
-        const uint64_t sec_bh = (r.prev_body_h1 != 0ULL && r.prev_body_h1 != d.body_hash)
-                                    ? r.prev_body_h1
-                                    : ((r.prev_body_h2 != 0ULL && r.prev_body_h2 != d.body_hash) ? r.prev_body_h2 : 0ULL);
+        const uint64_t pri_dh = (d.disp_hash != 0ULL) ? d.disp_hash : r.prev_disp_h1;
+        const uint64_t sec_dh = (d.disp_hash != 0ULL)
+            ? ((r.prev_disp_h1 != 0ULL && r.prev_disp_h1 != d.disp_hash)
+                   ? r.prev_disp_h1
+                   : ((r.prev_disp_h2 != 0ULL && r.prev_disp_h2 != d.disp_hash) ? r.prev_disp_h2 : 0ULL))
+            : r.prev_disp_h2;
+        const uint64_t pri_bh = (d.body_hash != 0ULL) ? d.body_hash : r.prev_body_h1;
+        const uint64_t sec_bh = (d.body_hash != 0ULL)
+            ? ((r.prev_body_h1 != 0ULL && r.prev_body_h1 != d.body_hash)
+                   ? r.prev_body_h1
+                   : ((r.prev_body_h2 != 0ULL && r.prev_body_h2 != d.body_hash) ? r.prev_body_h2 : 0ULL))
+            : r.prev_body_h2;
         const char* nm   = (r.name && r.name[0]) ? r.name : "Unnamed";
         const char* bind = (r.binding_expr && r.binding_expr[0]) ? r.binding_expr : "0";
         const char* cont = (i + 1u < count) ? " \\" : "";
         std::fprintf(fp,
                      "    X(\"%s\", %s, 0x%016llXULL, 0x%016llXULL, 0x%016llXULL, 0x%016llXULL)%s\n",
                      nm, bind,
-                     static_cast<unsigned long long>(d.disp_hash),
+                     static_cast<unsigned long long>(pri_dh),
                      static_cast<unsigned long long>(sec_dh),
-                     static_cast<unsigned long long>(d.body_hash),
+                     static_cast<unsigned long long>(pri_bh),
                      static_cast<unsigned long long>(sec_bh),
                      cont);
     }

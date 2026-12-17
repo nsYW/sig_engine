@@ -26,6 +26,7 @@ struct PeSection {
         if (is_mapped) {
             return (vsize != 0) ? vsize : raw_size;
         }
+        if (vsize == 0) return raw_size;
         return (raw_size != 0 && raw_size < vsize) ? raw_size : vsize;
     }
     bool ContainsRva(uint32_t rva, size_t len = 1) const {
@@ -745,9 +746,10 @@ struct RuntimePdataIndex {
         ranges.clear();
     }
 
-    bool Init(uintptr_t base) noexcept {
+    bool Init(uintptr_t base, size_t max_buf_bytes = 0u) noexcept {
         Clear();
         if (!base) return false;
+        if (max_buf_bytes != 0u && max_buf_bytes < 0x40u) return false;
 
         const auto* bytes = reinterpret_cast<const uint8_t*>(base);
         uint16_t e_magic = 0u;
@@ -759,6 +761,9 @@ struct RuntimePdataIndex {
         }
 
         const uint32_t nt_off = static_cast<uint32_t>(e_lfanew);
+        if (max_buf_bytes != 0u && static_cast<size_t>(nt_off) + 0xA8u > max_buf_bytes) {
+            return false;
+        }
         const uint8_t* nt = bytes + nt_off;
         uint32_t pe_sig = 0u;
         uint16_t num_sec = 0u;
@@ -777,6 +782,7 @@ struct RuntimePdataIndex {
         std::memcpy(&img_sz, nt + 0x50u, sizeof(img_sz));
         std::memcpy(&num_dirs, nt + 0x84u, sizeof(num_dirs));
         if (img_sz < 0x1000u) return false;
+        if (max_buf_bytes != 0u && static_cast<size_t>(img_sz) > max_buf_bytes) return false;
         const uint32_t sec_off = nt_off + 0x18u + static_cast<uint32_t>(opt_sz);
         if (sec_off > img_sz) return false;
 
@@ -805,37 +811,56 @@ struct RuntimePdataIndex {
             }
         }
 
-        if (num_dirs <= 3u) return false;
+        if (num_dirs <= 3u) {
+            Clear();
+            return false;
+        }
         uint32_t exc_rva = 0u;
         uint32_t exc_sz = 0u;
         std::memcpy(&exc_rva, nt + 0xA0u, sizeof(exc_rva));
         std::memcpy(&exc_sz, nt + 0xA4u, sizeof(exc_sz));
         if (exc_rva == 0u || exc_sz < 12u || exc_rva >= img_sz || exc_sz > img_sz - exc_rva) {
+            Clear();
             return false;
         }
 
         const uint8_t* const rt = bytes + exc_rva;
         const size_t cnt = static_cast<size_t>(exc_sz / 12u);
-        ranges.reserve(cnt);
-        uint32_t prev_b = 0u;
-        bool sorted = true;
-        for (size_t i = 0u; i < cnt; ++i) {
-            uint32_t b = 0u;
-            uint32_t e = 0u;
-            std::memcpy(&b, rt + i * 12u + 0u, sizeof(b));
-            std::memcpy(&e, rt + i * 12u + 4u, sizeof(e));
-            if (b != 0u && e > b && e <= img_sz) {
-                if (b < prev_b) sorted = false;
-                prev_b = b;
-                ranges.push_back(Range{b, e});
+        if (cnt == 0u || cnt > 4u * 1024u * 1024u) {
+            Clear();
+            return false;
+        }
+        try {
+            ranges.reserve(cnt);
+            uint32_t prev_b = 0u;
+            uint32_t prev_e = 0u;
+            bool sorted = true;
+            for (size_t i = 0u; i < cnt; ++i) {
+                uint32_t b = 0u;
+                uint32_t e = 0u;
+                std::memcpy(&b, rt + i * 12u + 0u, sizeof(b));
+                std::memcpy(&e, rt + i * 12u + 4u, sizeof(e));
+                if (b != 0u && e > b && e <= img_sz) {
+                    if (b < prev_b || (b == prev_b && e < prev_e)) sorted = false;
+                    prev_b = b;
+                    prev_e = e;
+                    ranges.push_back(Range{b, e});
+                }
             }
+            if (!sorted) {
+                std::sort(ranges.begin(), ranges.end(), [](const Range& a, const Range& b) noexcept {
+                    return (a.begin < b.begin) || (a.begin == b.begin && a.end < b.end);
+                });
+            }
+        } catch (...) {
+            Clear();
+            return false;
         }
-        if (!sorted) {
-            std::sort(ranges.begin(), ranges.end(), [](const Range& a, const Range& b) noexcept {
-                return (a.begin < b.begin) || (a.begin == b.begin && a.end < b.end);
-            });
+        if (ranges.empty()) {
+            Clear();
+            return false;
         }
-        return !ranges.empty();
+        return true;
     }
 
     bool LookupRange(uint32_t rva, uint32_t& out_begin, uint32_t& out_end) const noexcept {
