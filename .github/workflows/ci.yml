@@ -1,0 +1,25 @@
+name: CI (sig_engine Win64)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout sig_engine
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC x64 Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure & Build sig_engine (MSVC x64 Release)
+        run: |
+          cmake -S . -B build -A x64
+          cmake --build build --config Release -- /m

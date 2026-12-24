@@ -80,21 +80,59 @@ inline bool PrologueUsesRbpFrame(const uint8_t* code, size_t len) noexcept {
     return false;
 }
 
+inline size_t MatchMultiByteNopLen(const uint8_t* p, size_t max_len) noexcept {
+    if (!p || max_len == 0u) return 0u;
+    if (p[0] == 0x90u || p[0] == 0xCCu) return 1u;
+    size_t pref = 0u;
+    while (pref < max_len && pref < 11u && p[pref] == 0x66u) {
+        ++pref;
+    }
+    if (pref > 0u && pref < max_len && p[pref] == 0x90u) {
+        return pref + 1u;
+    }
+    if (pref + 2u < max_len && p[pref] == 0x0Fu && p[pref + 1u] == 0x1Fu) {
+        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(p, max_len);
+        if (ins.len >= pref + 3u && ins.len <= max_len) {
+            return ins.len;
+        }
+    }
+    return 0u;
+}
+
+inline bool IsAllInterFuncPadding(const uint8_t* p, size_t len) noexcept {
+    if (!p || len == 0u) return false;
+    size_t pos = 0u;
+    while (pos < len) {
+        const size_t n = MatchMultiByteNopLen(p + pos, len - pos);
+        if (n == 0u) return false;
+        pos += n;
+    }
+    return true;
+}
+
 inline uint32_t ResolveFullFunctionSpan(const PeView& pe, uint32_t fn_rva, uint32_t max_bytes) noexcept {
     if (!pe.valid || !pe.IsTextRva(fn_rva, 1u)) return 0u;
     uint32_t b = 0u, e = 0u;
     uint32_t span = 0u;
     if (pe.LookupFunction(fn_rva, b, e) && b == fn_rva && e > fn_rva) {
         uint32_t end_rva = e;
-        // Merge UNW_FLAG_CHAININFO and MSVC shrink-wrapped contiguous .pdata chunks (no INT3 between them).
+        // Merge UNW_FLAG_CHAININFO (including small Clang alignment pad <= 16B) and MSVC shrink-wrapped .pdata chunks.
         const auto& fns = pe.pdata_fns;
         auto it = std::lower_bound(
             fns.begin(), fns.end(), fn_rva,
             [](const RuntimeFn& r, uint32_t key) noexcept { return r.begin_rva < key; });
         while (it != fns.end()) {
-            const bool is_same_primary =
+            bool is_same_primary =
                 (it->begin_rva == fn_rva ||
                  (it->primary_begin_rva == fn_rva && it->begin_rva <= end_rva));
+            if (!is_same_primary && it->primary_begin_rva == fn_rva &&
+                it->begin_rva > end_rva && (it->begin_rva - end_rva) <= 16u) {
+                const uint32_t gap = it->begin_rva - end_rva;
+                const uint8_t* gap_ptr = pe.RvaToPtr(end_rva, gap);
+                if (gap_ptr && IsAllInterFuncPadding(gap_ptr, gap)) {
+                    is_same_primary = true;
+                }
+            }
             bool is_contiguous_split = false;
             if (!is_same_primary && it->begin_rva == end_rva && end_rva > fn_rva) {
                 const uint8_t* prev_b = pe.RvaToPtr(end_rva - 1u, 1u);
@@ -128,6 +166,42 @@ inline uint32_t ResolveFullFunctionSpan(const PeView& pe, uint32_t fn_rva, uint3
     return span;
 }
 
+struct FunctionSpanChunk {
+    uint32_t begin_rva = 0u;
+    uint32_t end_rva   = 0u;
+};
+
+// Collects primary + non-contiguous UNW_FLAG_CHAININFO cold chunks (Clang/LLVM cold splitting).
+inline size_t CollectFunctionChainedSpans(const PeView& pe,
+                                          uint32_t fn_rva,
+                                          FunctionSpanChunk* out_chunks,
+                                          size_t max_chunks) noexcept {
+    if (!pe.valid || !out_chunks || max_chunks == 0u || !pe.IsTextRva(fn_rva, 1u)) return 0u;
+    uint32_t b = 0u, e = 0u;
+    if (!pe.LookupFunction(fn_rva, b, e) || b != fn_rva || e <= fn_rva) {
+        const uint32_t span = ResolveFullFunctionSpan(pe, fn_rva, 0u);
+        if (span == 0u) return 0u;
+        out_chunks[0] = { fn_rva, fn_rva + span };
+        return 1u;
+    }
+    size_t n = 0u;
+    for (const auto& rf : pe.pdata_fns) {
+        if (rf.begin_rva == fn_rva || rf.primary_begin_rva == fn_rva) {
+            if (rf.end_rva <= rf.begin_rva) continue;
+            if (n > 0u && rf.begin_rva <= out_chunks[n - 1u].end_rva) {
+                if (rf.end_rva > out_chunks[n - 1u].end_rva) {
+                    out_chunks[n - 1u].end_rva = rf.end_rva;
+                }
+                continue;
+            }
+            if (n < max_chunks) {
+                out_chunks[n++] = { rf.begin_rva, rf.end_rva };
+            }
+        }
+    }
+    return n;
+}
+
 }
 
 inline BodyContractDigest ComputeNormalizedBodyContract(const uint8_t* code,
@@ -144,11 +218,23 @@ inline BodyContractDigest ComputeNormalizedBodyContract(const uint8_t* code,
     size_t pos = 0u;
     while (pos < effective_len) {
         if (pos >= 8u && pos + 3u < effective_len &&
-            code[pos] == 0xCCu && code[pos + 1u] == 0xCCu &&
-            code[pos + 2u] == 0xCCu && code[pos + 3u] == 0xCCu) {
+            ((code[pos] == 0xCCu && code[pos + 1u] == 0xCCu &&
+              code[pos + 2u] == 0xCCu && code[pos + 3u] == 0xCCu) ||
+             (code[pos] == 0x90u && code[pos + 1u] == 0x90u &&
+              code[pos + 2u] == 0x90u && code[pos + 3u] == 0x90u &&
+              detail::IsAllInterFuncPadding(code + pos, effective_len - pos)))) {
             break;
         }
-        const sig_x64::InsnInfo ins = sig_x64::DecodeInsn(code + pos, effective_len - pos);
+        if (pos >= 8u && (code[pos] == 0x66u || code[pos] == 0x0Fu) &&
+            detail::MatchMultiByteNopLen(code + pos, effective_len - pos) >= 3u &&
+            detail::IsAllInterFuncPadding(code + pos, effective_len - pos)) {
+            break;
+        }
+        sig_x64::InsnInfo ins = sig_x64::DecodeInsn(code + pos, effective_len - pos);
+        if (ins.len == 0u && pos + 2u <= effective_len &&
+            code[pos] == 0x0Fu && code[pos + 1u] == 0x0Bu) {
+            ins.len = 2u;
+        }
         if (ins.len == 0u || pos + ins.len > effective_len) break;
 
         uint8_t norm[16]{};
@@ -507,6 +593,32 @@ inline bool DumpBodyContractsHeader(const PeView&                  pe,
     }
     std::fclose(fp);
     return true;
+}
+
+inline BodyContractDigest ComputeTransitiveBodyContract(const PeView& pe,
+                                                        uint32_t root_rva,
+                                                        const uint32_t* dep_rvas,
+                                                        size_t dep_count,
+                                                        uint32_t max_bytes = 0u) noexcept {
+    BodyContractDigest out = ComputeFunctionBodyContract(pe, root_rva, max_bytes);
+    if (out.disp_hash == 0ULL || !dep_rvas || dep_count == 0u) {
+        return out;
+    }
+    uint64_t dh = out.disp_hash;
+    uint64_t bh = out.body_hash;
+    for (size_t i = 0u; i < dep_count; ++i) {
+        if (dep_rvas[i] == 0u) continue;
+        const BodyContractDigest dd = ComputeFunctionBodyContract(pe, dep_rvas[i], max_bytes);
+        if (dd.disp_hash == 0ULL) continue;
+        dh ^= dd.disp_hash + 0x9E3779B97F4A7C15ULL + (dh << 6) + (dh >> 2);
+        bh ^= dd.body_hash + 0x9E3779B97F4A7C15ULL + (bh << 6) + (bh >> 2);
+        out.bytes_hashed += dd.bytes_hashed;
+        out.insn_count   += dd.insn_count;
+        out.disp_count   += dd.disp_count;
+    }
+    out.disp_hash = detail::FinalizeSplitMix64(dh);
+    out.body_hash = detail::FinalizeSplitMix64(bh);
+    return out;
 }
 
 }
