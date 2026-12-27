@@ -214,6 +214,10 @@ struct PeView {
     bool IsExecRva(uint32_t rva, uint32_t len = 1u) const;
     bool IsRdataRva(uint32_t rva, size_t len = 1) const { return rdata.ContainsRva(rva, len); }
     bool IsDataRva(uint32_t rva, size_t len = 1) const { return data.ContainsRva(rva, len); }
+    bool IsDataVirtualRva(int64_t rva, uint32_t size) const noexcept {
+        return rva >= static_cast<int64_t>(data.va) &&
+               rva + size <= static_cast<int64_t>(data.va) + static_cast<int64_t>(data.vsize);
+    }
 
     const uint8_t* RvaToPtr(uint32_t rva, size_t min_bytes = 1) const;
     bool ReadU32(uint32_t rva, uint32_t& out) const;

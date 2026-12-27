@@ -399,6 +399,26 @@ inline uint64_t ComputeContractTableHash(const BodyContract* table, size_t count
     return h;
 }
 
+enum class ContractResult { MissingRva, ShortEntry, MissingHash, Mismatch, Verified };
+
+constexpr BodyContractMode ContractModeFromByte(uint8_t value) noexcept {
+    return value >= 2u ? BodyContractMode::kStrictBody :
+           value == 1u ? BodyContractMode::kStructDispSafe : BodyContractMode::kDisabled;
+}
+
+enum class ContractHashPolicy { RequirePrimary, Either };
+
+inline ContractResult CheckInstallContract(const PeView& pe, uint32_t rva, bool entry_ready,
+                                           const BodyContractEntry& spec, BodyContractMode mode,
+                                           ContractHashPolicy policy) noexcept {
+    if (!rva) return ContractResult::MissingRva;
+    if (!entry_ready) return ContractResult::ShortEntry;
+    if (!spec.disp_hash_1 && !spec.body_hash_1 &&
+        (policy == ContractHashPolicy::RequirePrimary || (!spec.disp_hash_2 && !spec.body_hash_2)))
+        return ContractResult::MissingHash;
+    return VerifyBodyContract(pe, rva, spec, mode) ? ContractResult::Verified : ContractResult::Mismatch;
+}
+
 struct BatchContractVerifyResult {
     uint32_t checked  = 0u;
     uint32_t verified = 0u;
@@ -424,6 +444,33 @@ inline void AppendSleptContractName(char* dst, size_t dst_cap, size_t& pos, cons
     pos += cp;
     dst[pos] = '\0';
 }
+
+// Keep the host's report layout and the order of names in its fixed buffers.
+class ContractCoverage {
+    size_t slept_pos_ = 0, skipped_pos_ = 0;
+public:
+    template<class Report>
+    void Record(Report& report, ContractResult result, const char* name) noexcept {
+        if constexpr (requires { report.body_contracts_total; }) {
+            ++report.body_contracts_total;
+            if (result != ContractResult::Verified && result != ContractResult::Mismatch) {
+                if (result == ContractResult::MissingRva) ++report.body_contracts_missing_rva;
+                else if (result == ContractResult::ShortEntry) ++report.body_contracts_short;
+                else ++report.body_contracts_missing_hash;
+                AppendSleptContractName(report.body_contract_skipped_names,
+                                        sizeof(report.body_contract_skipped_names), skipped_pos_, name);
+                return;
+            }
+        }
+        if (result == ContractResult::Mismatch || result == ContractResult::Verified)
+            ++report.body_contracts_checked;
+        if (result == ContractResult::Mismatch) {
+            ++report.body_contracts_slept;
+            AppendSleptContractName(report.body_contract_slept_names,
+                                    sizeof(report.body_contract_slept_names), slept_pos_, name);
+        }
+    }
+};
 
 namespace detail {
 

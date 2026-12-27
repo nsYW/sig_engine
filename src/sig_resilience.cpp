@@ -4629,6 +4629,11 @@ bool OverrideTable::ParseFromString(const char* json_text,
         }
     }
 
+    // Never let a second identity or a root-level map shadow a chosen profile.
+    auto ambiguous_pe = [](const JsonVal& obj) noexcept {
+        return obj.Find("pe") && (obj.Find("size_of_image") || obj.Find("pe_sha256") || obj.Find("header_sha256"));
+    };
+    if (ambiguous_pe(root)) return false;
     auto match_pe_identity = [&fp](const JsonVal& obj,
                                    uint32_t& out_size_of_image,
                                    Sha256Digest& out_sha) noexcept -> bool {
@@ -4673,8 +4678,13 @@ bool OverrideTable::ParseFromString(const char* json_text,
 
     if (const JsonVal* profiles_jv = root.Find("profiles")) {
         if (profiles_jv->kind != JsonVal::Kind::Arr) return false;
+        for (const auto* field : {"pe", "size_of_image", "pe_sha256", "header_sha256", "anchor_probes",
+                                  "sym_overrides", "symbol_overrides", "symbols", "off_overrides",
+                                  "offset_overrides", "offsets", "force_disable_subsystems"}) {
+            if (root.Find(field)) return false;
+        }
         for (const auto& prof : profiles_jv->arr) {
-            if (prof.kind != JsonVal::Kind::Obj) return false;
+            if (prof.kind != JsonVal::Kind::Obj || ambiguous_pe(prof) || prof.Find("profiles")) return false;
             if (const JsonVal* p_status = prof.Find("status")) {
                 if (p_status->kind != JsonVal::Kind::Str) return false;
                 if (p_status->sval != "VERIFIED") continue;
@@ -4761,8 +4771,26 @@ bool OverrideTable::ParseFromString(const char* json_text,
             *this = OverrideTable{};
             return false;
         }
+        // Match the Studio's Unicode whitespace check, including non-breaking spaces.
+        auto valid_name = [](const std::string& s) {
+            if (s.empty() || s.find('\0') != std::string::npos) return false;
+            std::wstring wide(s.size(), L'\0');
+            const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(),
+                                              static_cast<int>(s.size()), wide.data(),
+                                              static_cast<int>(wide.size()));
+            if (n <= 0) return false;
+            for (int i = 0; i < n; ++i) {
+                const wchar_t c = wide[i];
+                if ((c >= 9 && c <= 13) || (c >= 0x1c && c <= 0x20) ||
+                    c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) ||
+                    c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000) {
+                    return false;
+                }
+            }
+            return true;
+        };
         for (const auto& elem : dis_jv->arr) {
-            if (elem.kind != JsonVal::Kind::Str || elem.sval.empty()) {
+            if (elem.kind != JsonVal::Kind::Str || !valid_name(elem.sval)) {
                 *this = OverrideTable{};
                 return false;
             }
@@ -4806,6 +4834,10 @@ bool OverrideTable::ParseFromString(const char* json_text,
                     probe.bytes[probe.len++] = static_cast<uint8_t>(bnum);
                 }
             } else {
+                *this = OverrideTable{};
+                return false;
+            }
+            if (!probe.len || probe.rva >= json_size_of_image || probe.len > json_size_of_image - probe.rva) {
                 *this = OverrideTable{};
                 return false;
             }
