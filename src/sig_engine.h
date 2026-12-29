@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -326,6 +327,17 @@ private:
     std::vector<AobPattern> patterns_;
 };
 
+uint32_t ContiguousFunctionEnd(const PeView& pe, uint32_t entry) noexcept;
+
+uint32_t ResolveScopedRel32(const PeView& pe, uint32_t entry,
+                            std::initializer_list<uint8_t> before,
+                            std::initializer_list<uint8_t> opcode,
+                            std::initializer_list<uint8_t> after,
+                            uint32_t* matched_site = nullptr, size_t expected_matches = 1) noexcept;
+
+uint32_t FindUniqueInsnSequence(const PeView& pe, uint32_t entry,
+                                const uint8_t* bytes, size_t length) noexcept;
+
 size_t ScanScopedAob(const PeView& pe,
                      uint32_t fn_begin,
                      uint32_t fn_end,
@@ -445,6 +457,14 @@ public:
 };
 
 void ComputeBestAnchor(const uint8_t* mask, size_t len, uint8_t& out_off, uint8_t& out_len);
+
+struct UnwindBodyKey {
+    uint32_t bytes;
+    uint64_t fnv;
+};
+
+void ResolveUniqueBodies(const PeView& pe, const UnwindBodyKey* keys,
+                         uint32_t* rvas, size_t count) noexcept;
 
 uint64_t Fnv1a64(const void* data, size_t len, uint64_t seed = 14695981039346656037ULL);
 uint32_t Crc32(const void* data, size_t len, uint32_t seed = 0);

@@ -941,6 +941,33 @@ void ComputeBestAnchor(const uint8_t* mask, size_t len, uint8_t& out_off, uint8_
     out_len = static_cast<uint8_t>(best_len);
 }
 
+void ResolveUniqueBodies(const PeView& pe, const UnwindBodyKey* keys,
+                         uint32_t* rvas, size_t count) noexcept {
+    if (!rvas || !count) return;
+    std::fill_n(rvas, count, 0u);
+    if (!pe.valid || !keys) return;
+    for (const auto& fn : pe.pdata_fns) {
+        if (!fn.begin_rva || fn.end_rva <= fn.begin_rva) continue;
+        const uint32_t size = fn.end_rva - fn.begin_rva;
+        if (!pe.IsTextRva(fn.begin_rva, size)) continue;
+        uint64_t hash = 0;
+        bool hashed = false;
+        for (size_t i = 0; i < count; ++i) {
+            if (keys[i].bytes != size) continue;
+            if (!hashed) {
+                const auto* code = pe.RvaToPtr(fn.begin_rva, size);
+                if (!code) break;
+                hash = Fnv1a64(code, size);
+                hashed = true;
+            }
+            if (keys[i].fnv == hash)
+                rvas[i] = rvas[i] ? UINT32_MAX : fn.begin_rva;
+        }
+    }
+    for (size_t i = 0; i < count; ++i)
+        if (rvas[i] == UINT32_MAX) rvas[i] = 0;
+}
+
 uint64_t Fnv1a64(const void* data, size_t len, uint64_t seed) {
     if (!data || len == 0) return seed;
     const auto* p = static_cast<const uint8_t*>(data);
@@ -2268,6 +2295,81 @@ size_t BatchResolveExactThenAutoWildcard(const PeView& pe,
     } catch (...) {
         return 0u;
     }
+}
+
+uint32_t ContiguousFunctionEnd(const PeView& pe, uint32_t entry) noexcept {
+    uint32_t primary = 0, begin = 0, end = 0;
+    if (!entry || !pe.LookupPrimaryFunction(entry, primary, begin, end) ||
+        primary != entry || begin != entry || end <= begin || end > pe.size_of_image) return 0;
+    uint32_t next = 0;
+    while (pe.LookupPrimaryFunction(end, primary, begin, next) && primary == entry) {
+        if (begin != end || next <= end || next > pe.size_of_image) return 0;
+        end = next;
+    }
+    return end;
+}
+
+uint32_t ResolveScopedRel32(const PeView& pe, uint32_t entry,
+                            std::initializer_list<uint8_t> before,
+                            std::initializer_list<uint8_t> opcode,
+                            std::initializer_list<uint8_t> after,
+                            uint32_t* matched_site, size_t expected_matches) noexcept {
+    if (matched_site) *matched_site = 0;
+    const uint32_t end = ContiguousFunctionEnd(pe, entry);
+    if (!opcode.size() || opcode.size() > 11 || end <= entry ||
+        !pe.IsTextRva(entry, end - entry)) return 0;
+    const auto* code = pe.RvaToPtr(entry, end - entry);
+    if (!code) return 0;
+    const size_t size = end - entry, prefix = before.size(), disp = opcode.size();
+    if (prefix > size || disp + 4 > size - prefix || after.size() > size - prefix - disp - 4) return 0;
+    const size_t last = size - prefix - disp - 4 - after.size();
+    if (!expected_matches || (matched_site && expected_matches != 1)) return 0;
+    size_t seen = 0, cursor = 0;
+    uint32_t resolved = 0, location = 0;
+    for (size_t off = 0; off <= last; ++off) {
+        const auto* p = code + off + prefix;
+        if (*p != *opcode.begin() || std::memcmp(p, opcode.begin(), disp) ||
+            (prefix && std::memcmp(code + off, before.begin(), prefix)) ||
+            (after.size() && std::memcmp(p + disp + 4, after.begin(), after.size()))) continue;
+        if (++seen > expected_matches || cursor > off) return 0;
+        const size_t site = off + prefix;
+        while (cursor < site) {
+            const auto step = sig_x64::DecodeInsn(code + cursor, size - cursor);
+            if (!step.len || (cursor < off && cursor + step.len > off) || cursor + step.len > site) return 0;
+            cursor += step.len;
+        }
+        const auto ins = sig_x64::DecodeInsn(code + site, size - site);
+        const bool branch = ins.is_direct_call_rel32 || ins.is_direct_jmp_rel32 || ins.is_jcc_rel32;
+        if (ins.len < disp + 4 || ins.len > disp + 4 + after.size()) return 0;
+        if (branch ? ins.len != disp + 4 :
+            (!ins.has_rip_rel || ins.disp_off != disp || ins.disp_size != 4)) return 0;
+        if (expected_matches > 1 && !ins.is_direct_call_rel32) return 0;
+        location = entry + static_cast<uint32_t>(site);
+        const uint32_t target = DecodeRel32Target(pe, location, static_cast<uint32_t>(disp), ins.len, branch);
+        if (!target || (resolved && target != resolved)) return 0;
+        resolved = target;
+        cursor = site + ins.len;
+    }
+    if (seen != expected_matches) return 0;
+    if (matched_site) *matched_site = location;
+    return resolved;
+}
+
+uint32_t FindUniqueInsnSequence(const PeView& pe, uint32_t entry,
+                                const uint8_t* bytes, size_t length) noexcept {
+    const uint32_t begin = entry, end = ContiguousFunctionEnd(pe, entry);
+    if (!bytes || !length || end <= begin || length > end - begin) return 0;
+    uint32_t hit = 0;
+    if (ScanScopedAob(pe, begin, end, bytes, nullptr, length, &hit, 1) != 1) return 0;
+    const auto* code = pe.RvaToPtr(begin, end - begin);
+    if (!code) return 0;
+    const size_t first = hit - begin, stop = first + length;
+    for (size_t off = 0; off < stop;) {
+        const auto ins = sig_x64::DecodeInsn(code + off, end - begin - off);
+        if (!ins.len || off + ins.len > stop || (off < first && off + ins.len > first)) return 0;
+        off += ins.len;
+    }
+    return hit;
 }
 
 size_t ScanScopedAob(const PeView& pe,
